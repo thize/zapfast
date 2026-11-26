@@ -400,6 +400,31 @@ pub fn start(injector: &Injector) {
     });
     injector.send(Event::Link(LinkStatus::Connected));
     injector.send(Event::Chats(chats()));
+    injector.send(Event::Contacts(contacts()));
+}
+
+/// Daniel, Elisa and Fábio, who have no chat yet.
+pub const DANIEL: &str = "5511911110010@s.whatsapp.net";
+pub const ELISA: &str = "5511911110011@s.whatsapp.net";
+pub const FABIO: &str = "5511911110012@s.whatsapp.net";
+
+/// The address book: the people of the demo chats and three more.
+pub fn contacts() -> Vec<zapfast::model::Contact> {
+    [
+        (ANA, "Ana Souza"),
+        (BRUNO, "Bruno Lima"),
+        (CAMILA, "Dra. Camila"),
+        (DANIEL, "Daniel Rocha"),
+        (ELISA, "Elisa Prado"),
+        (FABIO, "Fábio Nunes"),
+    ]
+    .into_iter()
+    .map(|(id, name)| zapfast::model::Contact {
+        id: id.to_owned(),
+        full_name: Some(name.to_owned()),
+        ..Default::default()
+    })
+    .collect()
 }
 
 /// The events of the pairing screen: a code to scan.

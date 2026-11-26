@@ -20,6 +20,7 @@ use crate::ui::{ActivePalette, palette};
 use crate::views::avatar::Avatars;
 use crate::views::chat_list::{ChatListView, ChatListViewEvent};
 use crate::views::login::LoginView;
+use crate::views::new_chat::{NewChat, NewChatEvent};
 use crate::views::panel::{ChatPanel, PanelEvent};
 use crate::views::settings::{SettingsView, SettingsViewEvent};
 use crate::views::toast::{self, LIFETIME, Toast};
@@ -87,6 +88,9 @@ pub struct Shell {
     /// The settings page, over the whole window while it is open.
     settings_view: Option<Entity<SettingsView>>,
     _settings_events: Option<Subscription>,
+    /// The new-chat page, over the chat list while it is open.
+    new_chat: Option<Entity<NewChat>>,
+    _new_chat_events: Option<Subscription>,
     /// The appearance the window is forced to (`Some(dark)`), `None` to
     /// follow the system: the command line's, else the settings' theme.
     forced: Rc<Cell<Option<bool>>>,
@@ -143,6 +147,7 @@ impl Shell {
             window,
             |this, _, event: &ChatListViewEvent, window, cx| match event {
                 ChatListViewEvent::OpenSettings => this.open_settings(window, cx),
+                ChatListViewEvent::NewChat => this.open_new_chat(window, cx),
             },
         );
         // GPUI redraws every view when the window gains or loses focus; the
@@ -181,6 +186,8 @@ impl Shell {
             viewer: None,
             settings_view: None,
             _settings_events: None,
+            new_chat: None,
+            _new_chat_events: None,
             forced: forced.clone(),
             cli_forced: forced_dark.is_some(),
             _panel_events: None,
@@ -241,6 +248,42 @@ impl Shell {
         if self.forced.replace(chosen) != chosen {
             paint_appearance(&self.forced, window, cx);
         }
+    }
+
+    /// Opens the new-chat page over the chat list.
+    pub fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_chat.is_some() {
+            return;
+        }
+        let store = self.store.clone();
+        let page = cx.new(|cx| NewChat::new(store, window, cx));
+        self._new_chat_events = Some(cx.subscribe_in(
+            &page,
+            window,
+            |this, _, NewChatEvent::Close, window, cx| this.close_new_chat(window, cx),
+        ));
+        self.new_chat = Some(page);
+        cx.notify();
+    }
+
+    /// Closes the new-chat page: the open chat, or the shell, has the keys.
+    pub fn close_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_chat.take().is_none() {
+            return;
+        }
+        self._new_chat_events = None;
+        match &self.panel {
+            Some(panel) => {
+                let handle = panel.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            None => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn new_chat(&self) -> Option<&Entity<NewChat>> {
+        self.new_chat.as_ref()
     }
 
     /// Opens the settings page over the window.
@@ -411,12 +454,14 @@ impl Render for Shell {
             .bg(p.window)
             .child(
                 div()
+                    .relative()
                     .flex_none()
                     .w(px(SIDEBAR_WIDTH))
                     .h_full()
                     .border_r_1()
                     .border_color(p.outline)
-                    .child(self.list.clone()),
+                    .child(self.list.clone())
+                    .children(self.new_chat.clone()),
             )
             .child(div().flex_1().min_w_0().h_full().child(right))
             .children(self.viewer.clone())
@@ -492,6 +537,67 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(shell.read_with(cx, |shell, _| shell.viewer().is_none()));
+    }
+
+    #[gpui::test]
+    fn the_new_chat_page_lists_people_and_starts_a_chat_with_one_or_a_number(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::demo::{DANIEL, contacts};
+        use crate::views::new_chat::Row;
+        let demo = launch(cx, true);
+        let store = demo.store.clone();
+        let (shell, cx) = cx.add_window_view({
+            let store = store.clone();
+            move |window, cx| Shell::new(store, Stats::new(), Some(true), window, cx)
+        });
+        let open_page = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_new_chat(window, cx)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            shell
+                .read_with(cx, |shell, _| shell.new_chat().cloned())
+                .expect("the page opened")
+        };
+        let page = open_page(cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.rows().len()),
+            contacts().len()
+        );
+
+        // Typing narrows the list; a pick opens the chat that did not exist.
+        cx.simulate_input("daniel");
+        cx.run_until_parked();
+        let rows = page.read_with(cx, |page, _| page.rows().to_vec());
+        assert!(matches!(&rows[..], [Row::Person(person)] if person.id == DANIEL));
+        page.update(cx, |page, cx| page.choose(0, cx));
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.new_chat().is_none()));
+        store.read_with(cx, |store, cx| {
+            let list = store.chats.read(cx);
+            assert_eq!(list.open.as_deref(), Some(DANIEL));
+            assert_eq!(list.chat(DANIEL).unwrap().name, "Daniel Rocha");
+        });
+
+        // A number nobody saved: the first row starts a chat with it.
+        let page = open_page(cx);
+        cx.simulate_input("+55 11 91234-5678");
+        cx.run_until_parked();
+        let first = page.read_with(cx, |page, _| page.rows().first().cloned());
+        let number = "5511912345678@s.whatsapp.net";
+        assert!(matches!(first, Some(Row::Number { ref id, .. }) if id == number));
+        page.update(cx, |page, cx| page.choose(0, cx));
+        cx.run_until_parked();
+        store.read_with(cx, |store, cx| {
+            let list = store.chats.read(cx);
+            assert_eq!(list.open.as_deref(), Some(number));
+            assert_eq!(list.chat(number).unwrap().name, "+5511912345678");
+        });
+
+        // Escape leaves the page without choosing anything.
+        let _ = open_page(cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.new_chat().is_none()));
     }
 
     #[gpui::test]

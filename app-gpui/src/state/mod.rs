@@ -2,6 +2,7 @@
 //! commands move through it.
 
 pub mod chats;
+pub mod contacts;
 pub mod conversation;
 pub mod qr;
 pub mod session;
@@ -9,6 +10,7 @@ pub mod settings;
 pub mod store;
 
 pub use chats::{ChatFilter, ChatList, ChatListEvent};
+pub use contacts::{Contacts, Person};
 pub use conversation::{ChatSearch, Conversation, ConversationEvent};
 pub use qr::QrModules;
 pub use session::{Me, PairingMethod, Session, SessionEvent};

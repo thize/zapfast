@@ -18,9 +18,10 @@ use std::rc::Rc;
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, Subscription};
 use zapfast::backend::{Command, Event, Refusal, Unsent};
-use zapfast::model::{ChatId, MediaState, Message, ReplyTarget};
+use zapfast::model::{Chat, ChatId, MediaState, Message, ReplyTarget, phone_of};
 
 use super::chats::ChatList;
+use super::contacts::Contacts;
 use super::conversation::Conversation;
 use super::session::{Me, Session};
 use super::settings::{AppSettings, SettingsEvent};
@@ -75,6 +76,8 @@ impl EventEmitter<StoreEvent> for Store {}
 pub struct Store {
     pub session: Entity<Session>,
     pub chats: Entity<ChatList>,
+    /// The people the account has a name for, for starting new chats.
+    pub contacts: Entity<Contacts>,
     conversations: HashMap<ChatId, Entity<Conversation>>,
     sink: Rc<dyn CommandSink>,
     /// Whether the window is the one the reader is looking at: a chat read in
@@ -107,6 +110,7 @@ impl Store {
             _settings: follow,
             session: cx.new(|_| Session::default()),
             chats: cx.new(|_| ChatList::default()),
+            contacts: cx.new(|_| Contacts::default()),
             conversations: HashMap::new(),
             sink,
             window_active: true,
@@ -260,6 +264,9 @@ impl Store {
                     conversation.update(cx, |c, cx| c.set_progress(&message, percent, cx));
                 }
             }
+            Event::Contacts(contacts) => self
+                .contacts
+                .update(cx, |known, cx| known.upsert(contacts, cx)),
             Event::ChatHits {
                 chat,
                 query,
@@ -457,6 +464,27 @@ impl Store {
                 .update(cx, |list, cx| list.mark_read_locally(chat, cx));
             self.send_mark_read(chat);
         }
+    }
+
+    /// Opens the chat with `id`, making it first when there is none: a chat
+    /// with a person never written to is created in the archive (and listed
+    /// once a message is sent) before anything is said.
+    pub fn start_chat(&mut self, id: &str, name: &str, cx: &mut Context<Self>) {
+        if self.chats.read(cx).chat(id).is_none() {
+            let name = if name.is_empty() {
+                phone_of(id).map_or_else(|| id.to_owned(), |phone| format!("+{phone}"))
+            } else {
+                name.to_owned()
+            };
+            self.chats.update(cx, |list, cx| {
+                list.upsert(Chat::new(id.to_owned(), name.clone()), cx)
+            });
+            self.sink.send(Command::EnsureChat {
+                chat: id.to_owned(),
+                name,
+            });
+        }
+        self.open_chat(Some(id.to_owned()), cx);
     }
 
     /// Mutes a chat until `until` (`Some(0)` always, `None` unmutes): in the
@@ -1014,6 +1042,33 @@ mod tests {
                 "refused Offline".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn starting_a_chat_creates_it_once_and_opens_it(cx: &mut TestAppContext) {
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        sink.take();
+        let new = "5511977770000@s.whatsapp.net";
+        store.update(cx, |store, cx| {
+            store.start_chat(new, "", cx);
+            store.start_chat(new, "ignored", cx);
+            store.start_chat(CHAT, "Ana", cx);
+        });
+        let sent = sink.take();
+        let ensured: Vec<_> = sent
+            .iter()
+            .filter_map(|c| match c {
+                Command::EnsureChat { chat, name } => Some((chat.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ensured, [(new, "+5511977770000")], "once, for the new one");
+        store.read_with(cx, |store, cx| {
+            let list = store.chats.read(cx);
+            assert_eq!(list.open.as_deref(), Some(CHAT), "the last one opened");
+            assert_eq!(list.chat(new).unwrap().name, "+5511977770000");
+        });
     }
 
     #[gpui::test]

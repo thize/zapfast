@@ -14,6 +14,7 @@ pub mod login;
 pub mod markup;
 pub mod media;
 pub mod msgview;
+pub mod new_chat;
 pub mod panel;
 pub mod search;
 pub mod selectable;

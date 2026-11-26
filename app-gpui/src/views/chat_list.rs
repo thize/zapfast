@@ -24,6 +24,8 @@ pub const CHIPS_HEIGHT: f32 = 40.0;
 pub enum ChatListViewEvent {
     /// The menu button was pressed: show the settings.
     OpenSettings,
+    /// The plus button was pressed: show the new-chat page.
+    NewChat,
 }
 
 impl gpui::EventEmitter<ChatListViewEvent> for ChatListView {}
@@ -311,12 +313,12 @@ impl Render for ChatListView {
                         div()
                             .flex()
                             .gap(px(4.))
-                            .child(header_button(
-                                "new-chat",
-                                "Nova conversa",
-                                "icons/plus.svg",
-                                p,
-                            ))
+                            .child(
+                                header_button("new-chat", "Nova conversa", "icons/plus.svg", p)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ChatListViewEvent::NewChat)
+                                    })),
+                            )
                             .child(
                                 header_button("menu", "Configurações", "icons/ellipsis.svg", p)
                                     .on_click(cx.listener(|_, _, _, cx| {
