@@ -20,6 +20,10 @@ pub struct ToggleEmoji;
 /// Emitted when the clip button is pressed: the pane shows or hides its menu.
 pub struct ToggleAttach;
 
+/// Emitted when the microphone is pressed (the send button of an empty box):
+/// the pane starts recording a voice message.
+pub struct StartRecording;
+
 pub struct Composer {
     state: Entity<TextareaState>,
     /// Whether an empty box may be sent: files wait for it, and their caption
@@ -31,6 +35,7 @@ pub struct Composer {
 impl EventEmitter<Submit> for Composer {}
 impl EventEmitter<ToggleEmoji> for Composer {}
 impl EventEmitter<ToggleAttach> for Composer {}
+impl EventEmitter<StartRecording> for Composer {}
 
 impl Composer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -190,7 +195,12 @@ impl Render for Composer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let state = this.state.clone();
-                    this.submit(&state, window, cx);
+                    // An empty box is a microphone: the click starts a take.
+                    if state.read(cx).value().trim().is_empty() && !this.allow_empty {
+                        cx.emit(StartRecording);
+                    } else {
+                        this.submit(&state, window, cx);
+                    }
                 })),
             )
     }

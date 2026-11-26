@@ -39,7 +39,11 @@ pub fn launch(cx: &mut TestAppContext, connect: bool) -> Demo {
     let store = cx.new(|cx| Store::new(bridge.sink(), cx));
     // A test never opens the machine's sound device.
     store.update(cx, |store, cx| {
-        store.voice.update(cx, |voice, _| voice.silence())
+        store.voice.update(cx, |voice, _| voice.silence());
+        // ... nor its microphone: a take is two seconds of an even sound.
+        store.recording.update(cx, |recording, _| {
+            recording.rehearse(vec![0.2; 40], std::time::Duration::from_secs(2))
+        });
     });
     store.update(cx, |_, cx| bridge.pump(cx)).detach();
     if connect {

@@ -613,6 +613,28 @@ impl Responder {
         }
     }
 
+    /// What `Command::SendVoice` does: a voice message of the take's length,
+    /// with its waveform, whose file is ZapFast's own "received" sound.
+    fn send_voice(
+        &self,
+        chat: &str,
+        samples: &[f32],
+        quoting: Option<zapfast::model::ReplyTarget>,
+    ) {
+        let seconds = (samples.len() as f64 / f64::from(zapfast::voice::RATE)).round() as u32;
+        let mut file = media("audio/ogg; codecs=opus", samples.len() as u64);
+        file.path = Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/sounds/receive.wav"),
+        );
+        let content = Content::Audio {
+            media: file,
+            seconds: Some(seconds),
+            voice_note: true,
+            waveform: zapfast::voice::waveform(samples),
+        };
+        self.send_content(chat, content, quoting);
+    }
+
     fn send_content(
         &self,
         chat: &str,
@@ -739,6 +761,11 @@ impl CommandSink for Responder {
                     documents,
                 });
             }
+            Command::SendVoice {
+                chat,
+                samples,
+                quoting,
+            } => self.send_voice(&chat, &samples, quoting),
             Command::SendFiles {
                 chat,
                 paths,

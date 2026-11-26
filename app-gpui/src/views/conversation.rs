@@ -1763,6 +1763,82 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_microphone_records_a_take_that_is_sent_thrown_away_or_dropped(cx: &mut TestAppContext) {
+        use crate::views::composer::StartRecording;
+        use crate::views::recording_bar::RecordingBarEvent;
+        use std::time::Duration;
+        use zapfast::model::Content;
+        let (open, cx) = open(cx, ANA);
+        let panel = &open.panel;
+        let composer = panel.read_with(cx, |panel, _| panel.composer().clone());
+        let bar = panel.read_with(cx, |panel, _| panel.recording_bar().clone());
+        let recording = open.demo.store.read_with(cx, |s, _| s.recording.clone());
+        let before = open.view.read_with(cx, |view, _| view.message_count());
+        let is_recording =
+            |cx: &mut VisualTestContext| panel.read_with(cx, |p, cx| p.is_recording(cx));
+
+        // The microphone of an empty box starts a take, and the bar takes the
+        // composer's place.
+        assert!(!is_recording(cx));
+        composer.update(cx, |_, cx| cx.emit(StartRecording));
+        settle(cx);
+        assert!(is_recording(cx));
+        assert_eq!(
+            recording.read_with(cx, |r, _| r.chat().map(str::to_owned)),
+            Some(ANA.to_owned())
+        );
+
+        // Throwing it away brings the composer back and sends nothing.
+        bar.update(cx, |_, cx| cx.emit(RecordingBarEvent::Cancel));
+        settle(cx);
+        assert!(!is_recording(cx));
+        open.view
+            .read_with(cx, |view, _| assert_eq!(view.message_count(), before));
+
+        // Sending ends the take and puts a voice message at the end.
+        composer.update(cx, |_, cx| cx.emit(StartRecording));
+        settle(cx);
+        bar.update(cx, |_, cx| cx.emit(RecordingBarEvent::Send));
+        settle(cx);
+        assert!(!is_recording(cx));
+        open.view.read_with(cx, |view, _| {
+            assert_eq!(view.message_count(), before + 1);
+            let sent = view.message(before);
+            assert!(sent.outgoing());
+            match &sent.message.content {
+                Content::Audio {
+                    voice_note,
+                    seconds,
+                    waveform,
+                    ..
+                } => {
+                    assert!(*voice_note);
+                    assert_eq!(*seconds, Some(1));
+                    assert!(!waveform.is_empty());
+                }
+                other => panic!("a voice message was expected, got {other:?}"),
+            }
+        });
+
+        // A tap on the microphone is not a message.
+        recording.update(cx, |r, _| r.rehearse(vec![0.1], Duration::from_millis(100)));
+        composer.update(cx, |_, cx| cx.emit(StartRecording));
+        bar.update(cx, |_, cx| cx.emit(RecordingBarEvent::Send));
+        settle(cx);
+        open.view
+            .read_with(cx, |view, _| assert_eq!(view.message_count(), before + 1));
+
+        // Leaving the chat throws a take away.
+        recording.update(cx, |r, _| r.rehearse(vec![0.1], Duration::from_secs(3)));
+        composer.update(cx, |_, cx| cx.emit(StartRecording));
+        assert!(is_recording(cx));
+        open.demo
+            .store
+            .update(cx, |store, cx| store.open_chat(None, cx));
+        assert!(!recording.read_with(cx, |r, _| r.is_recording()));
+    }
+
+    #[gpui::test]
     fn a_voice_message_draws_a_control_that_downloads_the_file_then_plays_it(
         cx: &mut TestAppContext,
     ) {

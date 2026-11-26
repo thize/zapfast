@@ -23,6 +23,7 @@ use zapfast::model::{Chat, ChatId, Content, MediaState, Message, ReplyTarget, Up
 use super::chats::ChatList;
 use super::contacts::Contacts;
 use super::conversation::Conversation;
+use super::recording::Recording;
 use super::session::{Me, Session};
 use super::settings::{AppSettings, SettingsEvent};
 use super::voice::Voice;
@@ -81,6 +82,8 @@ pub struct Store {
     pub contacts: Entity<Contacts>,
     /// The player of voice messages and audio, one clip at a time.
     pub voice: Entity<Voice>,
+    /// The voice message being recorded, if any.
+    pub recording: Entity<Recording>,
     /// The voice messages whose played receipt was sent in this run.
     played: HashSet<String>,
     conversations: HashMap<ChatId, Entity<Conversation>>,
@@ -117,6 +120,7 @@ impl Store {
             chats: cx.new(|_| ChatList::default()),
             contacts: cx.new(|_| Contacts::default()),
             voice: cx.new(Voice::new),
+            recording: cx.new(Recording::new),
             played: HashSet::new(),
             conversations: HashMap::new(),
             sink,
@@ -365,6 +369,12 @@ impl Store {
     /// Opens a chat (or closes the pane with `None`): its first page is asked
     /// for once, and what is unread in it is read.
     pub fn open_chat(&mut self, id: Option<ChatId>, cx: &mut Context<Self>) {
+        // A take belongs to the chat it began in: leaving it throws it away.
+        self.recording.update(cx, |recording, cx| {
+            if recording.chat() != id.as_deref() {
+                recording.cancel(cx);
+            }
+        });
         self.chats.update(cx, |list, cx| list.open(id.clone(), cx));
         if let Some(id) = id {
             self.ensure_loaded(&id, cx);
@@ -505,6 +515,40 @@ impl Store {
                 .update(cx, |list, cx| list.mark_read_locally(chat, cx));
             self.send_mark_read(chat);
         }
+    }
+
+    /// Starts recording a voice message in `chat`; what plays goes quiet
+    /// first. False when a take is running or the chat takes no sends.
+    pub fn start_recording(&mut self, chat: &str, cx: &mut Context<Self>) -> bool {
+        if !self.chats.read(cx).chat(chat).is_none_or(|c| c.can_send()) {
+            return false;
+        }
+        self.voice.update(cx, |voice, cx| voice.stop(cx));
+        self.recording
+            .update(cx, |recording, cx| recording.start(chat, cx))
+    }
+
+    /// Ends the take and sends it as a voice message (a reply when `quoting`).
+    /// False when there was nothing worth sending: no take, or a tap.
+    pub fn send_recording(&mut self, quoting: Option<ReplyTarget>, cx: &mut Context<Self>) -> bool {
+        let Some(take) = self
+            .recording
+            .update(cx, |recording, cx| recording.finish(cx))
+        else {
+            return false;
+        };
+        self.sink.send(Command::SendVoice {
+            chat: take.chat,
+            samples: take.samples,
+            quoting,
+        });
+        true
+    }
+
+    /// Throws the take away.
+    pub fn cancel_recording(&mut self, cx: &mut Context<Self>) {
+        self.recording
+            .update(cx, |recording, cx| recording.cancel(cx));
     }
 
     /// Asks for the desktop's file dialog; the files chosen come back staged
@@ -1179,6 +1223,52 @@ mod tests {
                 "refused Offline".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn a_take_goes_out_as_one_voice_message_in_the_chat_it_began_in(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let (store, sink) = setup(cx);
+        let mut read_only = chat("1@g.us", "Avisos", 1);
+        read_only.read_only = true;
+        apply(
+            &store,
+            Event::Chats(vec![chat(CHAT, "Ana", 100), read_only]),
+            cx,
+        );
+        store.update(cx, |store, cx| {
+            store
+                .recording
+                .update(cx, |r, _| r.rehearse(vec![0.2; 3], Duration::from_secs(2)))
+        });
+        sink.take();
+        let asked = store.update(cx, |store, cx| {
+            [
+                store.start_recording("1@g.us", cx),
+                store.start_recording(CHAT, cx),
+                store.start_recording(CHAT, cx),
+            ]
+        });
+        assert_eq!(asked, [false, true, false], "read only, started, running");
+        let sent = store.update(cx, |store, cx| {
+            [
+                store.send_recording(Some("m1".into()), cx),
+                store.send_recording(None, cx),
+            ]
+        });
+        assert_eq!(sent, [true, false], "the take goes once");
+        assert!(matches!(
+            &sink.take()[..],
+            [Command::SendVoice { chat, samples, quoting: Some(q) }]
+                if chat == CHAT && samples.len() == 48_000 && q.id == "m1"
+        ));
+        // A take can be thrown away, and sends nothing.
+        store.update(cx, |store, cx| {
+            store.start_recording(CHAT, cx);
+            store.cancel_recording(cx);
+        });
+        assert!(!store.update(cx, |store, cx| store.send_recording(None, cx)));
+        assert!(sink.take().is_empty());
     }
 
     #[gpui::test]

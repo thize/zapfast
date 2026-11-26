@@ -1,14 +1,17 @@
 //! The right-hand pane for an open chat: header, messages, the reply bar and
 //! the composer.
 
-use super::composer::{Composer, Submit, ToggleAttach, ToggleEmoji};
+use super::composer::{Composer, StartRecording, Submit, ToggleAttach, ToggleEmoji};
 use super::conversation::{ConversationView, ConversationViewEvent, ReplyDraft};
 use super::emoji_picker::{EmojiEvent, EmojiPicker};
+use super::recording_bar::{self, RecordingBar, RecordingBarEvent};
 use super::search::{SearchBar, SearchEvent};
 use super::timefmt;
 use super::viewer::ViewerItem;
 use crate::bench::Stats;
-use crate::state::{ChatList, Conversation, ConversationEvent, Store, StoreEvent};
+use crate::state::{
+    ChatList, Conversation, ConversationEvent, Recording, RecordingEvent, Store, StoreEvent,
+};
 use crate::ui::{avatar_picture as avatar, icon, name_color, palette};
 use crate::views::avatar::Avatars;
 use gpui::{
@@ -51,6 +54,9 @@ pub struct ChatPanel {
     emoji: Option<Entity<EmojiPicker>>,
     /// Whether the clip's menu (photo or document) is open.
     attach_menu: bool,
+    /// The take being recorded, and the bar that shows it.
+    recording: Entity<Recording>,
+    recording_bar: Entity<RecordingBar>,
     _emoji_events: Option<Subscription>,
     _search_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -83,6 +89,36 @@ impl ChatPanel {
         let on_toggle_attach = cx.subscribe(&composer, |this, _, _: &ToggleAttach, cx| {
             this.attach_menu = !this.attach_menu;
             cx.notify();
+        });
+        // The microphone of an empty box starts a take in this chat.
+        let on_record = cx.subscribe(&composer, |this, _, _: &StartRecording, cx| {
+            let chat = this.chat.clone();
+            this.store
+                .update(cx, |store, cx| store.start_recording(&chat, cx));
+        });
+        // The bar takes the composer's place while a take runs here, and the
+        // composer comes back when it ends; a failed microphone says so.
+        let recording = store.read(cx).recording.clone();
+        let bar = {
+            let recording = recording.clone();
+            cx.new(|cx| RecordingBar::new(recording, cx))
+        };
+        let on_recording = cx.subscribe_in(
+            &recording,
+            window,
+            |this, _, event: &RecordingEvent, window, cx| {
+                if matches!(event, RecordingEvent::Stopped) {
+                    this.composer
+                        .update(cx, |composer, cx| composer.focus(window, cx));
+                }
+                cx.notify();
+            },
+        );
+        let on_bar = cx.subscribe(&bar, |this, _, event: &RecordingBarEvent, cx| match event {
+            RecordingBarEvent::Cancel => this
+                .store
+                .update(cx, |store, cx| store.cancel_recording(cx)),
+            RecordingBarEvent::Send => this.send_recording(cx),
         });
         // Staged files let an empty box be sent, and their strip is drawn from
         // the state.
@@ -144,9 +180,14 @@ impl ChatPanel {
             menu: false,
             emoji: None,
             attach_menu: false,
+            recording,
+            recording_bar: bar,
             _emoji_events: None,
             _search_events: None,
             _subscriptions: vec![
+                on_record,
+                on_recording,
+                on_bar,
                 on_submit,
                 on_toggle_emoji,
                 on_toggle_attach,
@@ -317,6 +358,32 @@ impl ChatPanel {
         }
     }
 
+    // ----- voice messages --------------------------------------------------------
+
+    /// The bar that shows the take, shown in the composer's place.
+    pub fn recording_bar(&self) -> &Entity<RecordingBar> {
+        &self.recording_bar
+    }
+
+    /// Whether a take is being recorded in this chat.
+    pub fn is_recording(&self, cx: &gpui::App) -> bool {
+        self.recording.read(cx).chat() == Some(self.chat.as_str())
+    }
+
+    /// Ends the take and sends it, as a reply when one is open.
+    pub fn send_recording(&mut self, cx: &mut Context<Self>) {
+        let quoting = self
+            .reply
+            .as_ref()
+            .map(|draft| ReplyTarget::from(draft.message.as_str()));
+        let sent = self
+            .store
+            .update(cx, |store, cx| store.send_recording(quoting, cx));
+        if sent && self.reply.take().is_some() {
+            cx.notify();
+        }
+    }
+
     // ----- attachments -----------------------------------------------------------
 
     pub fn attach_menu_open(&self) -> bool {
@@ -394,6 +461,7 @@ impl Render for ChatPanel {
                     .update(cx, |avatars, cx| avatars.get(&path, cx))
             });
         let reply = self.reply.clone();
+        let recording_here = self.is_recording(cx);
         let (staged, uploads) = {
             let state = self.state.read(cx);
             (state.staged.clone(), state.uploads.clone())
@@ -576,7 +644,19 @@ impl Render for ChatPanel {
                 )
             }))
             .children(self.emoji.clone())
-            .child(self.composer.clone())
+            .child(if recording_here {
+                // Cached: its twenty redraws a second stay out of this pane.
+                self.recording_bar
+                    .clone()
+                    .cached(
+                        StyleRefinement::default()
+                            .w_full()
+                            .h(px(recording_bar::HEIGHT)),
+                    )
+                    .into_any_element()
+            } else {
+                self.composer.clone().into_any_element()
+            })
             .children(self.attach_menu.then(|| {
                 let item = |id: &'static str, label: &'static str, path: &'static str| {
                     div()

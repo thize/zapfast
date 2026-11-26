@@ -16,7 +16,7 @@ use zapfast::settings::ThemeChoice;
 use crate::bench::Stats;
 use crate::palette::Palette;
 use crate::state::{
-    ChatList, ChatListEvent, Session, SettingsEvent, Store, StoreEvent, VoiceEvent,
+    ChatList, ChatListEvent, RecordingEvent, Session, SettingsEvent, Store, StoreEvent, VoiceEvent,
 };
 use crate::ui::{ActivePalette, palette};
 use crate::views::avatar::Avatars;
@@ -177,6 +177,20 @@ impl Shell {
                 }
             },
         );
+        let on_recording = cx.subscribe(
+            &store.read(cx).recording.clone(),
+            |this, _, event: &RecordingEvent, cx| {
+                if let RecordingEvent::Error(error) = event {
+                    this.show_toast(
+                        Toast {
+                            text: format!("Não foi possível gravar: {error}"),
+                            kind: ToastKind::Error,
+                        },
+                        cx,
+                    );
+                }
+            },
+        );
         let on_store = cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
             if let Some(toast) = Toast::from_event(event) {
                 this.show_toast(toast, cx);
@@ -186,6 +200,7 @@ impl Shell {
             cx.observe(&session, |_, _, cx| cx.notify()),
             on_store,
             on_voice,
+            on_recording,
             on_open,
             on_settings,
             on_menu,
