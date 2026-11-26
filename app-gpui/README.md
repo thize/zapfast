@@ -92,7 +92,7 @@ Automated runs (`--bench`, `--snapshot`) never take focus: macOS Accessory polic
 - Sound: a video plays muted (the core's AAC and stretch pipeline is private to `src/video.rs`); voice messages, audio and documents are still chips.
 - A round video message is drawn as a circle, and a video can be played in the viewer too: neither is done.
 - Settings that need the egui app's machinery: custom themes, wallpaper choices, the app lock, per-chat notification limits, sounds for notifications, "Enter sends", the download folder, a proxy.
-- A toast layer for `StoreEvent::Error`/`Info`/`SendRefused`; scrolling to the announced message when a notification is clicked (it opens the chat).
+- Scrolling to the announced message when a notification is clicked (it opens the chat). A notice for `StoreEvent::Error`/`Info`/`SendRefused` shows at the bottom of the window for 5 s (`src/views/toast.rs`, one sleeping timer per notice).
 - Multiple accounts, attachments, calls, search in messages, pinned messages, starred, archived and locked chats.
 - Packaging: a signed `.app` with bundle id `me.paolino.zapfast-gpui` (`identity::bundle_id`); macOS delivers notifications only from a bundle, and `cargo run` is not one.
 - Windows and Linux were not run.

@@ -15,13 +15,14 @@ use zapfast::settings::ThemeChoice;
 
 use crate::bench::Stats;
 use crate::palette::Palette;
-use crate::state::{ChatList, ChatListEvent, Session, SettingsEvent, Store};
+use crate::state::{ChatList, ChatListEvent, Session, SettingsEvent, Store, StoreEvent};
 use crate::ui::{ActivePalette, palette};
 use crate::views::avatar::Avatars;
 use crate::views::chat_list::{ChatListView, ChatListViewEvent};
 use crate::views::login::LoginView;
 use crate::views::panel::{ChatPanel, PanelEvent};
 use crate::views::settings::{SettingsView, SettingsViewEvent};
+use crate::views::toast::{self, LIFETIME, Toast};
 use crate::views::viewer::{Viewer, ViewerEvent, ViewerItem};
 
 pub const SIDEBAR_WIDTH: f32 = 400.0;
@@ -96,6 +97,10 @@ pub struct Shell {
     _viewer_events: Option<Subscription>,
     stats: Rc<Stats>,
     focus: FocusHandle,
+    /// The notice over the bottom of the window, and which one it is, so an
+    /// older notice's timer never takes a newer one away.
+    toast: Option<Toast>,
+    toast_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -151,8 +156,14 @@ impl Shell {
             Theme::update(cx, |theme| theme.cursor_blink = caret_policy(active));
             activation_store.update(cx, |store, cx| store.set_window_active(active, cx));
         });
+        let on_store = cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
+            if let Some(toast) = Toast::from_event(event) {
+                this.show_toast(toast, cx);
+            }
+        });
         let subscriptions = vec![
             cx.observe(&session, |_, _, cx| cx.notify()),
+            on_store,
             on_open,
             on_settings,
             on_menu,
@@ -176,12 +187,43 @@ impl Shell {
             _viewer_events: None,
             stats,
             focus: cx.focus_handle(),
+            toast: None,
+            toast_seq: 0,
             _subscriptions: subscriptions,
         };
         let open = this.chats.read(cx).open.clone();
         this.show_chat(open, window, cx);
         this.follow_theme(window, cx);
         this
+    }
+
+    /// Shows `toast` over the window for [`LIFETIME`], in place of any other.
+    /// The only timer is one sleep per notice.
+    pub fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.toast = Some(toast);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LIFETIME).await;
+            this.update(cx, |this, cx| {
+                if this.toast_seq == seq {
+                    this.dismiss_toast(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if self.toast.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
     }
 
     /// Takes the theme the settings choose (unless the command line forced
@@ -379,6 +421,12 @@ impl Render for Shell {
             .child(div().flex_1().min_w_0().h_full().child(right))
             .children(self.viewer.clone())
             .children(self.settings_view.clone())
+            .children(self.toast.as_ref().map(|toast| {
+                let shell = cx.entity().downgrade();
+                toast::element(toast, p, move |_, cx| {
+                    shell.update(cx, |shell, cx| shell.dismiss_toast(cx)).ok();
+                })
+            }))
             .into_any_element()
     }
 }
@@ -444,6 +492,42 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(shell.read_with(cx, |shell, _| shell.viewer().is_none()));
+    }
+
+    #[gpui::test]
+    fn a_notice_shows_is_replaced_and_goes_away_by_itself(cx: &mut TestAppContext) {
+        let demo = launch(cx, true);
+        let store = demo.store.clone();
+        let (shell, cx) = cx.add_window_view({
+            let store = store.clone();
+            move |window, cx| Shell::new(store, Stats::new(), Some(true), window, cx)
+        });
+        let text = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |shell, _| shell.toast().map(|toast| toast.text.clone()))
+        };
+        assert_eq!(text(&shell, cx), None);
+
+        store.update(cx, |_, cx| cx.emit(StoreEvent::Info("um".into())));
+        assert_eq!(text(&shell, cx).as_deref(), Some("um"));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // A newer notice replaces it, and the first one's timer, firing
+        // later, does not take the newer one away.
+        cx.executor().advance_clock(LIFETIME / 2);
+        store.update(cx, |_, cx| cx.emit(StoreEvent::Error("dois".into())));
+        cx.executor()
+            .advance_clock(LIFETIME / 2 + std::time::Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(text(&shell, cx).as_deref(), Some("dois"));
+
+        cx.executor().advance_clock(LIFETIME);
+        cx.run_until_parked();
+        assert_eq!(text(&shell, cx), None);
+
+        // A click takes it away too.
+        store.update(cx, |_, cx| cx.emit(StoreEvent::Info("três".into())));
+        shell.update(cx, |shell, cx| shell.dismiss_toast(cx));
+        assert_eq!(text(&shell, cx), None);
     }
 
     #[gpui::test]

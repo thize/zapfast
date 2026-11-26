@@ -19,6 +19,7 @@ pub mod selectable;
 pub mod selection;
 pub mod settings;
 pub mod timefmt;
+pub mod toast;
 pub mod viewer;
 
 #[cfg(test)]
