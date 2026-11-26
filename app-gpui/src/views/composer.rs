@@ -55,6 +55,17 @@ impl Composer {
         state.update(cx, |state, cx| state.focus(window, cx));
     }
 
+    /// Puts back the text of a refused send, unless something new was typed
+    /// in the meantime.
+    pub fn restore(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.read(cx).value().trim().is_empty() {
+            return;
+        }
+        self.state
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        cx.notify();
+    }
+
     #[cfg(test)]
     pub fn state(&self) -> &Entity<TextareaState> {
         &self.state

@@ -5,7 +5,7 @@ use super::composer::{Composer, Submit};
 use super::conversation::{ConversationView, ConversationViewEvent, ReplyDraft};
 use super::viewer::ViewerItem;
 use crate::bench::Stats;
-use crate::state::{ChatList, Conversation, Store};
+use crate::state::{ChatList, Conversation, Store, StoreEvent};
 use crate::ui::{avatar_picture as avatar, icon, name_color, palette};
 use crate::views::avatar::Avatars;
 use gpui::{
@@ -14,6 +14,7 @@ use gpui::{
     StyleRefinement, Styled, Subscription, Window, div, px,
 };
 use std::rc::Rc;
+use zapfast::backend::Unsent;
 use zapfast::model::{ChatId, ChatKind, ReplyTarget};
 
 /// What the panel asks of the window around it.
@@ -79,6 +80,21 @@ impl ChatPanel {
                 }
             },
         );
+        // A text the worker refused to send (no connection, a blocked
+        // contact) comes back into the box instead of being lost.
+        let on_refused =
+            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
+                if let StoreEvent::SendRefused {
+                    chat,
+                    unsent: Unsent::Text(text),
+                    ..
+                } = event
+                    && *chat == this.chat
+                {
+                    this.composer
+                        .update(cx, |composer, cx| composer.restore(text, window, cx));
+                }
+            });
         let on_chats = cx.observe(&chats, |_, _, cx| cx.notify());
         let on_avatars = cx.observe(&avatars, |_, _, cx| cx.notify());
         Self {
@@ -89,7 +105,7 @@ impl ChatPanel {
             conversation: view,
             composer,
             reply: None,
-            _subscriptions: vec![on_submit, on_reply, on_chats, on_avatars],
+            _subscriptions: vec![on_submit, on_reply, on_refused, on_chats, on_avatars],
         }
     }
 

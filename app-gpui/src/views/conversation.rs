@@ -1661,6 +1661,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_refused_text_comes_back_into_the_box_unless_new_text_is_there(cx: &mut TestAppContext) {
+        use crate::state::StoreEvent;
+        use zapfast::backend::{Refusal, Unsent};
+        let (open, cx) = open(cx, ANA);
+        let composer = open
+            .panel
+            .read_with(cx, |panel, cx| panel.composer().read(cx).state().clone());
+        let refuse = |chat: &str, text: &str, cx: &mut VisualTestContext| {
+            let event = StoreEvent::SendRefused {
+                chat: chat.to_owned(),
+                quoting: None,
+                unsent: Unsent::Text(text.to_owned()),
+                reason: Refusal::Offline,
+            };
+            open.demo.store.update(cx, |_, cx| cx.emit(event));
+        };
+        let value = |cx: &mut VisualTestContext| {
+            composer.read_with(cx, |state, _| state.value().to_string())
+        };
+
+        // Another chat's refusal is not this box's.
+        refuse("someone-else", "de outra conversa", cx);
+        assert_eq!(value(cx), "");
+        refuse(ANA, "não saiu", cx);
+        assert_eq!(value(cx), "não saiu");
+        // What was typed since stays.
+        refuse(ANA, "outra", cx);
+        assert_eq!(value(cx), "não saiu");
+    }
+
+    #[gpui::test]
     fn sending_shows_the_message_at_the_end_with_its_receipts(cx: &mut TestAppContext) {
         let (open, cx) = open(cx, ANA);
         let before = open.view.read_with(cx, |view, _| view.message_count());
