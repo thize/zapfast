@@ -33,14 +33,17 @@ pub enum ChatFilter {
     /// The favorites, in the phone's order after the pinned ones.
     Favorites,
     Groups,
+    /// The archived chats, which no other chip lists.
+    Archived,
 }
 
 impl ChatFilter {
-    pub const ALL: [ChatFilter; 4] = [
+    pub const ALL: [ChatFilter; 5] = [
         ChatFilter::All,
         ChatFilter::Unread,
         ChatFilter::Favorites,
         ChatFilter::Groups,
+        ChatFilter::Archived,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +52,7 @@ impl ChatFilter {
             ChatFilter::Unread => "Não lidas",
             ChatFilter::Favorites => "Favoritas",
             ChatFilter::Groups => "Grupos",
+            ChatFilter::Archived => "Arquivadas",
         }
     }
 
@@ -59,6 +63,7 @@ impl ChatFilter {
             ChatFilter::Unread => "Nenhuma conversa não lida",
             ChatFilter::Favorites => "Nenhuma conversa favorita",
             ChatFilter::Groups => "Nenhum grupo",
+            ChatFilter::Archived => "Nenhuma conversa arquivada",
         }
     }
 
@@ -68,6 +73,7 @@ impl ChatFilter {
             ChatFilter::Unread => chat.looks_unread(),
             ChatFilter::Favorites => chat.favorite,
             ChatFilter::Groups => chat.kind == ChatKind::Group,
+            ChatFilter::Archived => chat.archived,
         }
     }
 }
@@ -253,7 +259,10 @@ impl ChatList {
             .chats
             .iter()
             .filter(|chat| !chat.locked)
-            .filter(|chat| !needle.is_empty() || !chat.archived)
+            // Archived chats are listed by their chip, or found by a search.
+            .filter(|chat| {
+                self.filter == ChatFilter::Archived || !needle.is_empty() || !chat.archived
+            })
             .filter(|chat| {
                 !needle.is_empty()
                     || self.open.as_deref() == Some(chat.id.as_str())
@@ -496,6 +505,33 @@ mod tests {
         list.update(cx, |list, cx| list.set_query("favorite".into(), cx));
         assert_eq!(show(ChatFilter::Unread, cx), Vec::<String>::new());
         assert_eq!(show(ChatFilter::Favorites, cx).len(), 3);
+    }
+
+    #[gpui::test]
+    fn the_archived_chip_lists_only_archived_chats(cx: &mut TestAppContext) {
+        let list = cx.new(|_| ChatList::default());
+        let mut archived = chat("1@s.whatsapp.net", "Old", 5);
+        archived.archived = true;
+        let mut archived_group = chat("120363000000000001@g.us", "Old group", 9);
+        archived_group.archived = true;
+        list.update(cx, |list, cx| {
+            list.set_chats(
+                vec![
+                    archived,
+                    archived_group,
+                    chat("2@s.whatsapp.net", "Now", 50),
+                ],
+                cx,
+            )
+        });
+        let show = |filter: ChatFilter, cx: &mut TestAppContext| {
+            list.update(cx, |list, cx| list.set_filter(filter, cx));
+            names(&list, cx)
+        };
+        assert_eq!(show(ChatFilter::All, cx), ["Now"]);
+        assert_eq!(show(ChatFilter::Archived, cx), ["Old group", "Old"]);
+        assert_eq!(show(ChatFilter::Groups, cx), Vec::<String>::new());
+        assert_eq!(ChatFilter::ALL.len(), 5);
     }
 
     #[gpui::test]

@@ -330,6 +330,20 @@ impl ChatPanel {
         self.close_menu(cx);
     }
 
+    /// Archives the chat, or brings it back when it is archived. The list
+    /// follows once the phone confirms.
+    pub fn toggle_archived(&mut self, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        let archived = self
+            .chats
+            .read(cx)
+            .chat(&chat)
+            .is_some_and(|known| known.archived);
+        self.store
+            .update(cx, |store, cx| store.set_archived(&chat, !archived, cx));
+        self.close_menu(cx);
+    }
+
     /// Closes the chat: the pane goes back to its empty state.
     pub fn close_chat(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.open_chat(None, cx));
@@ -720,6 +734,7 @@ impl Render for ChatPanel {
             .children(self.menu.then(|| {
                 let muted = chat.as_ref().is_some_and(|chat| chat.muted(timefmt::now()));
                 let can_mark = chat.as_ref().is_some_and(|chat| !chat.looks_unread());
+                let archived = chat.as_ref().is_some_and(|chat| chat.archived);
                 let item = |id: &'static str, label: &'static str, path: &'static str| {
                     div()
                         .id(id)
@@ -794,6 +809,18 @@ impl Render for ChatPanel {
                         .on_click(cx.listener(|this, _, _, cx| this.mark_unread(cx))),
                     );
                 }
+                card = card.child(
+                    item(
+                        "menu-archive",
+                        if archived {
+                            "Desarquivar conversa"
+                        } else {
+                            "Arquivar conversa"
+                        },
+                        "icons/archive.svg",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_archived(cx))),
+                );
                 card = card.child(
                     item("menu-close", "Fechar conversa", "icons/x.svg")
                         .on_click(cx.listener(|this, _, _, cx| this.close_chat(cx))),

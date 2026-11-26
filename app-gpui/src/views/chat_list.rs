@@ -357,7 +357,7 @@ impl Render for ChatListView {
                     .h(px(CHIPS_HEIGHT))
                     .flex()
                     .items_start()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .px(px(12.))
                     .children(ChatFilter::ALL.into_iter().map(|filter| {
                         let active = filter == current;
@@ -373,7 +373,7 @@ impl Render for ChatListView {
                             .flex()
                             .items_center()
                             .h(px(28.))
-                            .px(px(12.))
+                            .px(px(10.))
                             .rounded_full()
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(13.))

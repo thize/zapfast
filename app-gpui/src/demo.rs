@@ -753,6 +753,19 @@ impl CommandSink for Responder {
                 quoting,
                 ..
             } => self.send_text(&chat, &text, quoting),
+            Command::SetArchived(chat, archived) => {
+                // The phone confirms with the chat as it is now.
+                let updated = {
+                    let mut world = self.world.borrow_mut();
+                    world.chats.iter_mut().find(|c| c.id == chat).map(|c| {
+                        c.archived = archived;
+                        c.clone()
+                    })
+                };
+                if let Some(chat) = updated {
+                    self.injector.send(Event::ChatUpdated(Box::new(chat)));
+                }
+            }
             Command::PickFiles { chat, documents } => {
                 // The dialog answers with one of the demo's pictures.
                 self.injector.send(Event::Picked {

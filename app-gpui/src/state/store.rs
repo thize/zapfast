@@ -668,6 +668,21 @@ impl Store {
         }
     }
 
+    /// Archives or unarchives a chat on the phone. The list changes when the
+    /// phone confirms (the chat's update), not before: a refusal leaves it as
+    /// it was.
+    pub fn set_archived(&mut self, chat: &str, archived: bool, cx: &mut Context<Self>) {
+        if self
+            .chats
+            .read(cx)
+            .chat(chat)
+            .is_some_and(|known| known.archived != archived)
+        {
+            self.sink
+                .send(Command::SetArchived(chat.to_owned(), archived));
+        }
+    }
+
     /// Mutes a chat until `until` (`Some(0)` always, `None` unmutes): in the
     /// list at once and on the backend.
     pub fn set_muted(&mut self, chat: &str, until: Option<i64>, cx: &mut Context<Self>) {
@@ -1223,6 +1238,32 @@ mod tests {
                 "refused Offline".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn archiving_asks_the_phone_and_waits_for_its_answer(cx: &mut TestAppContext) {
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        sink.take();
+        store.update(cx, |store, cx| {
+            store.set_archived(CHAT, true, cx);
+            // Already as asked, or not in the list: nothing to say.
+            store.set_archived(CHAT, false, cx);
+            store.set_archived("nobody", true, cx);
+        });
+        assert!(matches!(
+            &sink.take()[..],
+            [Command::SetArchived(c, true)] if c == CHAT
+        ));
+        // The list has not moved until the phone's answer.
+        let archived = |store: &Entity<Store>, cx: &mut TestAppContext| {
+            store.read_with(cx, |s, cx| s.chats.read(cx).chat(CHAT).unwrap().archived)
+        };
+        assert!(!archived(&store, cx));
+        let mut answer = chat(CHAT, "Ana", 100);
+        answer.archived = true;
+        apply(&store, Event::ChatUpdated(Box::new(answer)), cx);
+        assert!(archived(&store, cx));
     }
 
     #[gpui::test]

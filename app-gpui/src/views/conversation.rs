@@ -2021,6 +2021,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_more_menu_archives_and_brings_back_a_chat_once_the_phone_confirms(
+        cx: &mut TestAppContext,
+    ) {
+        let (open, cx) = open(cx, ANA);
+        let archived = |cx: &mut VisualTestContext| {
+            open.demo
+                .store
+                .read_with(cx, |s, cx| s.chats.read(cx).chat(ANA).unwrap().archived)
+        };
+        assert!(!archived(cx));
+        open.panel.update(cx, |panel, cx| panel.toggle_menu(cx));
+        settle(cx);
+        open.panel.update(cx, |panel, cx| panel.toggle_archived(cx));
+        settle(cx);
+        assert!(archived(cx), "the phone's answer archived it");
+        assert!(
+            !open.panel.read_with(cx, |p, _| p.menu_open()),
+            "the menu closed"
+        );
+        // It is out of the main list and in the archived one.
+        open.demo.store.read_with(cx, |store, cx| {
+            let list = store.chats.read(cx);
+            assert!(list.visible().iter().all(|chat| chat.id != ANA));
+        });
+        open.demo.store.update(cx, |store, cx| {
+            store.chats.update(cx, |list, cx| {
+                list.set_filter(crate::state::ChatFilter::Archived, cx)
+            })
+        });
+        open.demo.store.read_with(cx, |store, cx| {
+            let ids: Vec<_> = store
+                .chats
+                .read(cx)
+                .visible()
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            assert_eq!(ids, [ANA]);
+        });
+        open.panel.update(cx, |panel, cx| panel.toggle_archived(cx));
+        settle(cx);
+        assert!(!archived(cx));
+    }
+
+    #[gpui::test]
     fn the_more_menu_mutes_marks_unread_and_closes_the_chat(cx: &mut TestAppContext) {
         let (open, cx) = open(cx, ANA);
         let panel = &open.panel;
