@@ -27,6 +27,8 @@ pub const ME: &str = "5511900000000@s.whatsapp.net";
 
 /// Messages in a page of history.
 pub const PAGE: usize = 30;
+/// The most hits a search of a demo chat carries.
+const HITS: usize = 50;
 
 pub const ANA: &str = "5511911110001@s.whatsapp.net";
 pub const FAMILY: &str = "120363000000000001@g.us";
@@ -473,6 +475,51 @@ impl Responder {
         });
     }
 
+    /// The page `Command::LoadUntil` asks for: everything from message `id`
+    /// up to the one the reader's oldest message is, in one older page.
+    fn page_until(&self, chat: &str, id: &str, before: (i64, String)) {
+        let world = self.world.borrow();
+        let all = world.messages.get(chat).map(Vec::as_slice).unwrap_or(&[]);
+        let end = all
+            .iter()
+            .position(|m| m.id == before.1)
+            .unwrap_or(all.len());
+        let start = all[..end].iter().position(|m| m.id == id).unwrap_or(0);
+        self.injector.send(Event::Messages {
+            chat: chat.to_owned(),
+            messages: all[start..end].to_vec(),
+            older: true,
+            complete: start == 0,
+        });
+    }
+
+    /// What `Command::SearchChatMessages` answers: the messages whose text
+    /// holds `query` (ignoring case), newest first, at most [`HITS`].
+    fn search(&self, chat: &str, query: &str) {
+        let needle = query.trim().to_lowercase();
+        let world = self.world.borrow();
+        let all = world.messages.get(chat).map(Vec::as_slice).unwrap_or(&[]);
+        let mut found: Vec<Message> = all
+            .iter()
+            .rev()
+            .filter(|m| match &m.content {
+                Content::Text { text, .. } => text.to_lowercase().contains(&needle),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let truncated = found.len() > HITS;
+        found.truncate(HITS);
+        self.injector.send(Event::ChatHits {
+            chat: chat.to_owned(),
+            query: query.to_owned(),
+            from: None,
+            until: None,
+            messages: found,
+            truncated,
+        });
+    }
+
     fn send_text(&self, chat: &str, body: &str, quoting: Option<zapfast::model::ReplyTarget>) {
         let (message, delivered, updated) = {
             let mut world = self.world.borrow_mut();
@@ -578,6 +625,8 @@ impl CommandSink for Responder {
     fn send(&self, command: Command) {
         match command {
             Command::LoadChat { chat, before } => self.page(&chat, before),
+            Command::LoadUntil { chat, id, before } => self.page_until(&chat, &id, before),
+            Command::SearchChatMessages { chat, query, .. } => self.search(&chat, &query),
             Command::SendText {
                 chat,
                 text,

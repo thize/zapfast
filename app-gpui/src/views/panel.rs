@@ -3,6 +3,7 @@
 
 use super::composer::{Composer, Submit};
 use super::conversation::{ConversationView, ConversationViewEvent, ReplyDraft};
+use super::search::{SearchBar, SearchEvent};
 use super::viewer::ViewerItem;
 use crate::bench::Stats;
 use crate::state::{ChatList, Conversation, Store, StoreEvent};
@@ -38,6 +39,11 @@ pub struct ChatPanel {
     composer: Entity<Composer>,
     /// The message being answered, drawn as the bar above the composer.
     reply: Option<ReplyDraft>,
+    /// The chat's state, which the search bar reads its hits from.
+    state: Entity<Conversation>,
+    /// The search bar under the header, while the reader has it open.
+    search: Option<Entity<SearchBar>>,
+    _search_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,6 +58,7 @@ impl ChatPanel {
     ) -> Self {
         let chat = conversation.read(cx).chat.clone();
         let chats = store.read(cx).chats.clone();
+        let state = conversation.clone();
         let view = {
             let store = store.clone();
             cx.new(|cx| ConversationView::new(store, conversation, stats, cx))
@@ -105,8 +112,53 @@ impl ChatPanel {
             conversation: view,
             composer,
             reply: None,
+            state,
+            search: None,
+            _search_events: None,
             _subscriptions: vec![on_submit, on_reply, on_refused, on_chats, on_avatars],
         }
+    }
+
+    /// Opens the search bar under the header, or closes it when open.
+    pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            return self.close_search(window, cx);
+        }
+        let (store, state) = (self.store.clone(), self.state.clone());
+        let bar = cx.new(|cx| SearchBar::new(store, state, window, cx));
+        self._search_events = Some(cx.subscribe_in(
+            &bar,
+            window,
+            |this, _, event: &SearchEvent, window, cx| {
+                match event {
+                    SearchEvent::Show(id) => this
+                        .conversation
+                        .update(cx, |view, cx| view.jump_to_id(id, cx)),
+                    SearchEvent::Close => this.close_search(window, cx),
+                }
+            },
+        ));
+        self.search = Some(bar);
+        cx.notify();
+    }
+
+    /// Closes the search bar and gives the keys back to the chat.
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.search.take() else {
+            return;
+        };
+        self._search_events = None;
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.end_chat_search(&chat, cx));
+        drop(bar);
+        let handle = self.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub fn search_bar(&self) -> Option<&Entity<SearchBar>> {
+        self.search.as_ref()
     }
 
     /// Sends `text`, quoting the message being answered; the bar goes away
@@ -232,9 +284,14 @@ impl Render for ChatPanel {
                         "Chamada de vídeo",
                         "icons/video.svg",
                     ))
-                    .child(header_button("search", "Pesquisar", "icons/search.svg"))
+                    .child(
+                        header_button("search", "Pesquisar", "icons/search.svg").on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
+                        ),
+                    )
                     .child(header_button("more", "Mais opções", "icons/ellipsis.svg")),
             )
+            .children(self.search.clone())
             .child(
                 div().flex_1().min_h_0().child(
                     // Cached: the view re-renders only when it is notified, so

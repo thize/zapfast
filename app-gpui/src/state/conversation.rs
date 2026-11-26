@@ -32,6 +32,22 @@ pub enum ConversationEvent {
     Loading,
     /// A download's progress moved: only the rings need to draw again.
     Progress,
+    /// The search in this chat changed (asked, answered or closed): the rows
+    /// do not move.
+    Search,
+}
+
+/// A search inside one chat: what was asked and what the archive answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatSearch {
+    /// The text asked for, trimmed.
+    pub query: String,
+    /// The matching messages, newest first.
+    pub hits: Vec<Message>,
+    /// Whether the archive held more matches than `hits` carries.
+    pub truncated: bool,
+    /// Whether the answer to `query` has not come yet.
+    pub pending: bool,
 }
 
 /// Loaded history of one chat.
@@ -55,6 +71,8 @@ pub struct Conversation {
     pub revision: u64,
     /// Download progress, in percent, of the attachments being fetched.
     pub progress: HashMap<String, u8>,
+    /// The search the reader has open in this chat, if any.
+    pub search: Option<ChatSearch>,
 }
 
 impl EventEmitter<ConversationEvent> for Conversation {}
@@ -71,6 +89,59 @@ impl Conversation {
             phone_exhausted: false,
             revision: 0,
             progress: HashMap::new(),
+            search: None,
+        }
+    }
+
+    /// Starts a search for `query` (an empty one closes the search): the
+    /// hits stay on screen until the answer replaces them. False when there
+    /// is nothing to ask, or the same query is already asked.
+    pub fn begin_search(&mut self, query: &str, cx: &mut Context<Self>) -> bool {
+        let query = query.trim();
+        if query.is_empty() {
+            self.end_search(cx);
+            return false;
+        }
+        if self.search.as_ref().is_some_and(|s| s.query == query) {
+            return false;
+        }
+        let kept = self.search.take().map(|s| (s.hits, s.truncated));
+        let (hits, truncated) = kept.unwrap_or_default();
+        self.search = Some(ChatSearch {
+            query: query.to_owned(),
+            hits,
+            truncated,
+            pending: true,
+        });
+        cx.emit(ConversationEvent::Search);
+        cx.notify();
+        true
+    }
+
+    /// The archive's answer to a search. One for a query the reader has since
+    /// replaced or closed is dropped.
+    pub fn finish_search(
+        &mut self,
+        query: &str,
+        hits: Vec<Message>,
+        truncated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(search) = self.search.as_mut().filter(|s| s.query == query.trim()) else {
+            return;
+        };
+        search.hits = hits;
+        search.truncated = truncated;
+        search.pending = false;
+        cx.emit(ConversationEvent::Search);
+        cx.notify();
+    }
+
+    /// Closes the search.
+    pub fn end_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            cx.emit(ConversationEvent::Search);
+            cx.notify();
         }
     }
 

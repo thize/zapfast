@@ -137,6 +137,8 @@ pub struct ConversationView {
     /// The conversation's revision an older page was last asked for at, so a
     /// view at the top asks once per change of the state.
     asked_at: Option<u64>,
+    /// A message to show once history down to it has been paged in.
+    pending_jump: Option<String>,
     stats: Rc<Stats>,
     /// What the bubbles' pictures, stickers and clips hold between frames.
     media: BubbleMedia,
@@ -181,6 +183,7 @@ impl ConversationView {
             flash_task: None,
             menu: None,
             asked_at: None,
+            pending_jump: None,
             stats,
             media: BubbleMedia::default(),
             _conversation: subscription,
@@ -248,7 +251,8 @@ impl ConversationView {
         let conversation = self.conversation.clone();
         let total = conversation.read(cx).messages.len();
         match *event {
-            ConversationEvent::Loading | ConversationEvent::Progress => {}
+            ConversationEvent::Search | ConversationEvent::Progress => {}
+            ConversationEvent::Loading => self.finish_pending_jump(cx),
             ConversationEvent::Reset | ConversationEvent::Removed { .. } => self.rebuild(cx),
             ConversationEvent::Updated { index } => {
                 if total != self.views.len() || index >= total {
@@ -421,10 +425,36 @@ impl ConversationView {
         cx.notify();
     }
 
-    /// Jumps to the message a quote points at, if it is loaded.
-    fn jump_to_id(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// Jumps to the message `id` (a quote's, a search hit). One that is not
+    /// loaded is paged in from the archive first, and the jump happens when
+    /// the page arrives; if the archive has no such message nothing moves.
+    pub fn jump_to_id(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(index) = self.views.iter().position(|view| view.id() == id) {
+            self.pending_jump = None;
             self.jump_to(index, cx);
+            return;
+        }
+        // Set before asking: the answer can arrive as soon as the ask ends.
+        self.pending_jump = Some(id.to_owned());
+        let (chat, store) = (self.chat.clone(), self.store.clone());
+        let asked = store.update(cx, |store, cx| store.load_until(&chat, id, cx));
+        if !asked && !self.loading_older(cx) {
+            self.pending_jump = None;
+        }
+    }
+
+    /// Finishes a jump that waited for history: once the message is loaded it
+    /// is shown, and once the page came and it is still not there, the wait
+    /// is over.
+    fn finish_pending_jump(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_jump.clone() else {
+            return;
+        };
+        if let Some(index) = self.views.iter().position(|view| view.id() == id) {
+            self.pending_jump = None;
+            self.jump_to(index, cx);
+        } else if !self.loading_older(cx) {
+            self.pending_jump = None;
         }
     }
 
@@ -1689,6 +1719,79 @@ mod tests {
         // What was typed since stays.
         refuse(ANA, "outra", cx);
         assert_eq!(value(cx), "não saiu");
+    }
+
+    #[gpui::test]
+    fn searching_lists_the_hits_and_a_click_pages_an_old_one_in(cx: &mut TestAppContext) {
+        use crate::views::search::SearchEvent;
+        let (open, cx) = open(cx, ANA);
+        assert!(open.panel.read_with(cx, |p, _| p.search_bar().is_none()));
+        cx.update(|window, cx| {
+            open.panel
+                .update(cx, |panel, cx| panel.toggle_search(window, cx))
+        });
+        let bar = open
+            .panel
+            .read_with(cx, |p, _| p.search_bar().cloned())
+            .expect("the search bar opened");
+        let hits = |cx: &mut VisualTestContext| {
+            open.demo.store.update(cx, |store, cx| {
+                store
+                    .conversation(ANA, cx)
+                    .read(cx)
+                    .search
+                    .as_ref()
+                    .map(|s| (s.query.clone(), s.hits.len(), s.pending))
+            })
+        };
+        assert_eq!(
+            hits(cx),
+            None,
+            "nothing is searched before something is typed"
+        );
+
+        // Typing in the box searches the archive; the box has the focus.
+        cx.simulate_input("ajuda");
+        settle(cx);
+        let (query, count, pending) = hits(cx).expect("a search is open");
+        assert_eq!(query, "ajuda");
+        assert!(count > 1 && !pending, "{count} hits, pending: {pending}");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // The oldest hit is not among the loaded messages; showing it pages
+        // history in and then jumps to it.
+        let oldest = open.demo.store.update(cx, |store, cx| {
+            let conversation = store.conversation(ANA, cx);
+            let search = conversation.read(cx).search.clone().expect("a search");
+            search.hits.last().expect("a hit").id.clone()
+        });
+        let before = open.view.read_with(cx, |view, _| view.message_count());
+        assert!(
+            open.view.read_with(cx, |view, _| (0..before)
+                .all(|i| view.message(i).id() != oldest)),
+            "the oldest hit starts out unloaded"
+        );
+        bar.update(cx, |_, cx| cx.emit(SearchEvent::Show(oldest.clone())));
+        settle(cx);
+        open.view.read_with(cx, |view, _| {
+            assert!(view.message_count() > before, "history was paged in");
+            let shown = view.flash.expect("the message flashes");
+            assert_eq!(view.message(shown).id(), oldest);
+            assert!(view.pending_jump.is_none());
+        });
+
+        // A message the archive does not have ends the wait without moving.
+        open.view
+            .update(cx, |view, cx| view.jump_to_id("not-there", cx));
+        settle(cx);
+        open.view
+            .read_with(cx, |view, _| assert!(view.pending_jump.is_none()));
+
+        // Closing takes the bar and the hits away.
+        bar.update(cx, |bar, cx| bar.close(cx));
+        settle(cx);
+        assert!(open.panel.read_with(cx, |p, _| p.search_bar().is_none()));
+        assert_eq!(hits(cx), None);
     }
 
     #[gpui::test]

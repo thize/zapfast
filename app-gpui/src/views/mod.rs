@@ -15,6 +15,7 @@ pub mod markup;
 pub mod media;
 pub mod msgview;
 pub mod panel;
+pub mod search;
 pub mod selectable;
 pub mod selection;
 pub mod settings;

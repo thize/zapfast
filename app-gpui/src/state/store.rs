@@ -260,6 +260,19 @@ impl Store {
                     conversation.update(cx, |c, cx| c.set_progress(&message, percent, cx));
                 }
             }
+            Event::ChatHits {
+                chat,
+                query,
+                from: None,
+                until: None,
+                messages,
+                truncated,
+            } => {
+                if let Some(conversation) = self.conversations.get(&chat) {
+                    conversation
+                        .update(cx, |c, cx| c.finish_search(&query, messages, truncated, cx));
+                }
+            }
             Event::Error(message) => cx.emit(StoreEvent::Error(message)),
             Event::Info(message) => cx.emit(StoreEvent::Info(message)),
             _ => {}
@@ -351,6 +364,56 @@ impl Store {
             chat: chat.to_owned(),
             before: Some(before),
         });
+    }
+
+    /// Pages back through the archive until message `id` is loaded, in one
+    /// request. False when nothing was asked: the message is there, a page is
+    /// already on its way, or nothing is loaded to page before. The answer
+    /// arrives as an older page; one without `id` means it is not in the
+    /// archive.
+    pub fn load_until(&mut self, chat: &str, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(conversation) = self.conversations.get(chat).cloned() else {
+            return false;
+        };
+        let before = conversation.read_with(cx, |c, _| {
+            if c.message(id).is_some() || c.loading_older {
+                None
+            } else {
+                c.oldest().map(|m| (m.timestamp, m.id.clone()))
+            }
+        });
+        let Some(before) = before else {
+            return false;
+        };
+        conversation.update(cx, |c, cx| c.set_loading_older(true, cx));
+        self.sink.send(Command::LoadUntil {
+            chat: chat.to_owned(),
+            id: id.to_owned(),
+            before,
+        });
+        true
+    }
+
+    /// Searches the messages of one chat for `query`; an empty query closes
+    /// the search. The hits come back into the conversation's `search`.
+    pub fn search_chat(&mut self, chat: &str, query: &str, cx: &mut Context<Self>) {
+        let conversation = self.conversation(chat, cx);
+        let asked = conversation.update(cx, |c, cx| c.begin_search(query, cx));
+        if asked {
+            self.sink.send(Command::SearchChatMessages {
+                chat: chat.to_owned(),
+                query: query.trim().to_owned(),
+                from: None,
+                until: None,
+            });
+        }
+    }
+
+    /// Closes the search of one chat.
+    pub fn end_chat_search(&mut self, chat: &str, cx: &mut Context<Self>) {
+        if let Some(conversation) = self.conversations.get(chat).cloned() {
+            conversation.update(cx, |c, cx| c.end_search(cx));
+        }
     }
 
     /// Asks the phone for history older than the archive has. `explicit`: the
@@ -930,6 +993,86 @@ mod tests {
                 "refused Offline".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn searching_a_chat_asks_once_and_drops_stale_answers(cx: &mut TestAppContext) {
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        store.update(cx, |store, cx| {
+            store.search_chat(CHAT, "eng", cx);
+            store.search_chat(CHAT, " eng ", cx);
+        });
+        let asked = sink.take();
+        assert!(matches!(
+            &asked[..],
+            [Command::SearchChatMessages { chat, query, from: None, until: None }]
+                if chat == CHAT && query == "eng"
+        ));
+        let search = |store: &Entity<Store>, cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| {
+                store
+                    .conversation(CHAT, cx)
+                    .read(cx)
+                    .search
+                    .as_ref()
+                    .map(|s| (s.query.clone(), s.hits.len(), s.pending))
+            })
+        };
+        let hits = |query: &str, messages: Vec<Message>| Event::ChatHits {
+            chat: CHAT.into(),
+            query: query.into(),
+            from: None,
+            until: None,
+            messages,
+            truncated: false,
+        };
+        // An answer to another query, or one for a day range, is not ours.
+        apply(&store, hits("en", vec![message("m0", 5)]), cx);
+        assert_eq!(search(&store, cx), Some(("eng".into(), 0, true)));
+        apply(&store, hits("eng", vec![message("m1", 10)]), cx);
+        assert_eq!(search(&store, cx), Some(("eng".into(), 1, false)));
+        // A new query keeps the old hits on screen until its answer comes.
+        store.update(cx, |store, cx| store.search_chat(CHAT, "engine", cx));
+        assert_eq!(search(&store, cx), Some(("engine".into(), 1, true)));
+        assert_eq!(sink.take().len(), 1);
+        // An empty query closes the search and asks nothing.
+        store.update(cx, |store, cx| store.search_chat(CHAT, "  ", cx));
+        assert_eq!(search(&store, cx), None);
+        assert!(sink.take().is_empty());
+        // An answer arriving after that finds nothing open.
+        apply(&store, hits("engine", vec![message("m1", 10)]), cx);
+        assert_eq!(search(&store, cx), None);
+    }
+
+    #[gpui::test]
+    fn paging_to_a_message_asks_once_and_only_when_it_is_not_loaded(cx: &mut TestAppContext) {
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        apply(
+            &store,
+            Event::Messages {
+                chat: CHAT.into(),
+                messages: vec![message("m1", 10), message("m2", 20)],
+                older: false,
+                complete: false,
+            },
+            cx,
+        );
+        sink.take();
+        let asked = store.update(cx, |store, cx| {
+            [
+                store.load_until(CHAT, "m2", cx),
+                store.load_until(CHAT, "old", cx),
+                store.load_until(CHAT, "older", cx),
+            ]
+        });
+        assert_eq!(asked, [false, true, false], "loaded, asked, already asking");
+        assert!(matches!(
+            &sink.take()[..],
+            [Command::LoadUntil { chat, id, before }]
+                if chat == CHAT && id == "old" && *before == (10, "m1".to_owned())
+        ));
     }
 
     #[gpui::test]

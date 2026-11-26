@@ -9,7 +9,7 @@ pub mod settings;
 pub mod store;
 
 pub use chats::{ChatList, ChatListEvent};
-pub use conversation::{Conversation, ConversationEvent};
+pub use conversation::{ChatSearch, Conversation, ConversationEvent};
 pub use qr::QrModules;
 pub use session::{Me, PairingMethod, Session, SessionEvent};
 pub use settings::{AppSettings, SettingsEvent};
