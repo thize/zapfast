@@ -1934,6 +1934,19 @@ mod tests {
         row.update(cx, |row, cx| row.click(cx));
         assert_eq!(asked(cx), [id, id]);
         assert!(!row.read_with(cx, |row, _| row.waiting_for_file()));
+        // A click on the middle of the waveform goes to the middle of the clip.
+        settle(cx);
+        let bounds = row.read_with(cx, |row, _| row.bars_bounds());
+        assert!(bounds.size.width > px(0.), "the waveform was painted");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let seeks = open
+            .demo
+            .store
+            .read_with(cx, |store, cx| store.voice.read(cx).seeks());
+        assert_eq!(seeks.len(), 1, "{seeks:?}");
+        assert_eq!(seeks[0].0, id);
+        assert!((seeks[0].1 - 0.5).abs() < 0.05, "{seeks:?}");
         // The control draws in each of its states without failing.
         settle(cx);
     }

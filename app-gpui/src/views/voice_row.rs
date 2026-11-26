@@ -6,12 +6,14 @@
 //! A click on a file that is not there asks for it and plays it once it
 //! arrives. Voice messages sent to us are reported as played the first time.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Context, CursorStyle, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    hsla, px,
+    Bounds, Context, CursorStyle, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Render, Role, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, canvas, div, hsla, px,
 };
 use zapfast::audio::{State, speed_label};
 use zapfast::model::{ChatId, Content, MediaState};
@@ -36,7 +38,18 @@ pub struct VoiceRow {
     id: String,
     /// A click asked for a file that is not there: it plays when it comes.
     play_when_here: bool,
+    /// Where the waveform was painted, to turn a click into a place in the clip.
+    bars_at: Rc<Cell<Bounds<Pixels>>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where a click at `x` falls along a strip that starts at `left` and is
+/// `width` wide, from 0 to 1 (a click beside the strip lands on its end).
+pub fn fraction_at(x: f32, left: f32, width: f32) -> f32 {
+    if width <= 0.0 {
+        return 0.0;
+    }
+    ((x - left) / width).clamp(0.0, 1.0)
 }
 
 /// `seconds` as the phone writes a clip's length: `0:37`.
@@ -80,6 +93,7 @@ impl VoiceRow {
             chat,
             id,
             play_when_here: false,
+            bars_at: Rc::new(Cell::new(Bounds::default())),
             _subscriptions: vec![on_voice, on_conversation],
         }
     }
@@ -146,6 +160,27 @@ impl VoiceRow {
             }
         }
         cx.notify();
+    }
+
+    /// Plays the clip from `fraction` of its length (a click on the waveform).
+    /// Without the file there is no place to go to: it is asked for, as the
+    /// button does.
+    pub fn seek_to(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let Some(path) = self.path(cx) else {
+            return self.click(cx);
+        };
+        let id = self.id.clone();
+        self.voice
+            .update(cx, |voice, cx| voice.seek(&id, &path, fraction, cx));
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.mark_played(&chat, &id, cx));
+    }
+
+    /// Where the waveform was painted (tests).
+    #[cfg(test)]
+    pub fn bars_bounds(&self) -> Bounds<Pixels> {
+        self.bars_at.get()
     }
 
     /// Whether a click is waiting for the file (tests).
@@ -243,17 +278,38 @@ impl Render for VoiceRow {
                     .gap(px(2.))
                     .child(
                         div()
+                            .id("voice-bars")
+                            .role(Role::Slider)
+                            .aria_label("Posição do áudio")
+                            .relative()
                             .h(px(BAR_MAX))
                             .flex()
                             .items_center()
                             .gap(px(BAR_GAP))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                let bounds = this.bars_at.get();
+                                let fraction = fraction_at(
+                                    f32::from(event.position().x),
+                                    f32::from(bounds.left()),
+                                    f32::from(bounds.size.width),
+                                );
+                                this.seek_to(fraction, cx);
+                            }))
                             .children(bars.into_iter().enumerate().map(|(index, height)| {
                                 div()
                                     .w(px(BAR_WIDTH))
                                     .h(px(height))
                                     .rounded_full()
                                     .bg(if index < filled { accent } else { p.secondary })
-                            })),
+                            }))
+                            .child({
+                                let at = self.bars_at.clone();
+                                canvas(|_, _, _| (), move |bounds, _, _, _| at.set(bounds))
+                                    .absolute()
+                                    .inset_0()
+                            }),
                     )
                     .child(
                         div()
@@ -293,6 +349,18 @@ impl Render for VoiceRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_along_the_waveform_is_a_place_in_the_clip() {
+        assert_eq!(fraction_at(150., 100., 200.), 0.25);
+        assert_eq!(fraction_at(100., 100., 200.), 0.0);
+        assert_eq!(fraction_at(300., 100., 200.), 1.0);
+        // Beside the strip it lands on the nearer end; a strip never painted
+        // (no width) asks for the start.
+        assert_eq!(fraction_at(10., 100., 200.), 0.0);
+        assert_eq!(fraction_at(900., 100., 200.), 1.0);
+        assert_eq!(fraction_at(150., 100., 0.), 0.0);
+    }
 
     #[test]
     fn a_clip_length_reads_as_the_phone_writes_it() {

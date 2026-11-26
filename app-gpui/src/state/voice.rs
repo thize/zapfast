@@ -37,6 +37,9 @@ pub struct Voice {
     /// test must not open the sound device of the machine it runs on).
     #[cfg(test)]
     silenced: Option<Vec<String>>,
+    /// Tests: the places asked for, `(message, fraction)`.
+    #[cfg(test)]
+    seeks: Vec<(String, f32)>,
     _wakes: Task<()>,
 }
 
@@ -58,6 +61,8 @@ impl Voice {
             tick: None,
             #[cfg(test)]
             silenced: None,
+            #[cfg(test)]
+            seeks: Vec::new(),
             _wakes: task,
         }
     }
@@ -66,6 +71,12 @@ impl Voice {
     #[cfg(test)]
     pub fn silence(&mut self) {
         self.silenced = Some(Vec::new());
+    }
+
+    /// The places asked for since [`Voice::silence`] (tests).
+    #[cfg(test)]
+    pub fn seeks(&self) -> Vec<(String, f32)> {
+        self.seeks.clone()
     }
 
     /// The messages asked to play since [`Voice::silence`] (tests).
@@ -109,6 +120,24 @@ impl Voice {
             return;
         }
         if let Err(error) = self.player.toggle(message, path) {
+            self.player.stop();
+            cx.emit(VoiceEvent::Error(error));
+        }
+        self.keep_time(cx);
+        cx.notify();
+    }
+
+    /// Plays the clip of `message` from `fraction` (0 to 1) of its length,
+    /// starting it from `path` when it is not the one in the player.
+    pub fn seek(&mut self, message: &str, path: &Path, fraction: f32, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(requests) = self.silenced.as_mut() {
+            requests.push(message.to_owned());
+            self.seeks.push((message.to_owned(), fraction));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.player.seek(message, path, fraction) {
             self.player.stop();
             cx.emit(VoiceEvent::Error(error));
         }
