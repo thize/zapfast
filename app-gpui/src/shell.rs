@@ -15,7 +15,9 @@ use zapfast::settings::ThemeChoice;
 
 use crate::bench::Stats;
 use crate::palette::Palette;
-use crate::state::{ChatList, ChatListEvent, Session, SettingsEvent, Store, StoreEvent};
+use crate::state::{
+    ChatList, ChatListEvent, Session, SettingsEvent, Store, StoreEvent, VoiceEvent,
+};
 use crate::ui::{ActivePalette, palette};
 use crate::views::avatar::Avatars;
 use crate::views::chat_list::{ChatListView, ChatListViewEvent};
@@ -23,7 +25,7 @@ use crate::views::login::LoginView;
 use crate::views::new_chat::{NewChat, NewChatEvent};
 use crate::views::panel::{ChatPanel, PanelEvent};
 use crate::views::settings::{SettingsView, SettingsViewEvent};
-use crate::views::toast::{self, LIFETIME, Toast};
+use crate::views::toast::{self, LIFETIME, Toast, ToastKind};
 use crate::views::viewer::{Viewer, ViewerEvent, ViewerItem};
 
 pub const SIDEBAR_WIDTH: f32 = 400.0;
@@ -161,6 +163,20 @@ impl Shell {
             Theme::update(cx, |theme| theme.cursor_blink = caret_policy(active));
             activation_store.update(cx, |store, cx| store.set_window_active(active, cx));
         });
+        let on_voice = cx.subscribe(
+            &store.read(cx).voice.clone(),
+            |this, _, event: &VoiceEvent, cx| {
+                if let VoiceEvent::Error(error) = event {
+                    this.show_toast(
+                        Toast {
+                            text: format!("Não foi possível tocar o áudio: {error}"),
+                            kind: ToastKind::Error,
+                        },
+                        cx,
+                    );
+                }
+            },
+        );
         let on_store = cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
             if let Some(toast) = Toast::from_event(event) {
                 this.show_toast(toast, cx);
@@ -169,6 +185,7 @@ impl Shell {
         let subscriptions = vec![
             cx.observe(&session, |_, _, cx| cx.notify()),
             on_store,
+            on_voice,
             on_open,
             on_settings,
             on_menu,
@@ -598,6 +615,29 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(shell.read_with(cx, |shell, _| shell.new_chat().is_none()));
+    }
+
+    #[gpui::test]
+    fn a_clip_the_player_could_not_play_says_so_in_a_notice(cx: &mut TestAppContext) {
+        use crate::state::VoiceEvent;
+        let demo = launch(cx, true);
+        let store = demo.store.clone();
+        let (shell, cx) = cx.add_window_view({
+            let store = store.clone();
+            move |window, cx| Shell::new(store, Stats::new(), Some(true), window, cx)
+        });
+        let voice = store.read_with(cx, |store, _| store.voice.clone());
+        voice.update(cx, |_, cx| {
+            cx.emit(VoiceEvent::Error("The clip is empty".into()))
+        });
+        let toast = shell.read_with(cx, |shell, _| shell.toast().cloned());
+        let toast = toast.expect("a notice");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.text.starts_with("Não foi possível tocar o áudio"));
+        // A clip that merely ended says nothing.
+        shell.update(cx, |shell, cx| shell.dismiss_toast(cx));
+        voice.update(cx, |_, cx| cx.emit(VoiceEvent::Finished("m1".into())));
+        assert!(shell.read_with(cx, |shell, _| shell.toast().is_none()));
     }
 
     #[gpui::test]

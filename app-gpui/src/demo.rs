@@ -241,6 +241,12 @@ pub fn media_file(chat: &str, id: &str) -> Option<std::path::PathBuf> {
     if chat != ANA {
         return None;
     }
+    // Ana's voice message: ZapFast's own "message received" sound stands in.
+    if n == 30 {
+        return Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/sounds/receive.wav"),
+        );
+    }
     ANA_MEDIA
         .iter()
         .find(|entry| entry.n == n)

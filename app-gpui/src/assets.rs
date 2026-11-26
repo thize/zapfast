@@ -59,6 +59,8 @@ const FILES: &[(&str, &[u8])] = &[
     local!("volume-x.svg"),
     local!("copy.svg"),
     local!("play.svg"),
+    local!("pause.svg"),
+    zapfast!("rotate-ccw.svg"),
     local!("zoom-in.svg"),
     local!("zoom-out.svg"),
     local!("chevron-right.svg"),

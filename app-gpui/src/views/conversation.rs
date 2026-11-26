@@ -6,6 +6,7 @@
 use super::media::{self, BubbleMedia};
 use super::selectable::{self, Registry, SelectableText, TextColors};
 use super::viewer::ViewerItem;
+use super::voice_row::{self, VoiceRow};
 use crate::assets::WALLPAPER_TILE;
 use crate::bench::Stats;
 use crate::palette::Palette;
@@ -16,13 +17,15 @@ use crate::views::msgview::{MsgView, quoted_sender};
 use crate::views::selection::{Pos, Selection, Unit, extend_by_unit, snap_to_boundary, unit_range};
 use crate::views::timefmt;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity,
-    Window, actions, canvas, div, list, point, prelude::FluentBuilder, px, relative, svg,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, WeakEntity, Window, actions, canvas, div, list, point,
+    prelude::FluentBuilder, px, relative, svg,
 };
 use gpui_component::input;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 use zapfast::model::{ChatId, Delivery};
@@ -142,6 +145,8 @@ pub struct ConversationView {
     stats: Rc<Stats>,
     /// What the bubbles' pictures, stickers and clips hold between frames.
     media: BubbleMedia,
+    /// The play control of each voice message or audio file drawn.
+    voices: HashMap<String, Entity<VoiceRow>>,
     _conversation: Subscription,
 }
 
@@ -186,6 +191,7 @@ impl ConversationView {
             pending_jump: None,
             stats,
             media: BubbleMedia::default(),
+            voices: HashMap::new(),
             _conversation: subscription,
         };
         this.rebuild(cx);
@@ -236,6 +242,8 @@ impl ConversationView {
         let views = &self.views;
         self.media
             .retain(|id| views.iter().any(|view| view.id() == id));
+        self.voices
+            .retain(|id, _| views.iter().any(|view| view.id() == id));
         self.list.reset(self.rows.len());
         self.list.scroll_to_end();
         self.selection = None;
@@ -835,6 +843,34 @@ impl ConversationView {
         }
     }
 
+    /// The play control of a voice message or an audio file, an entity of its
+    /// own that redraws itself while the clip plays.
+    fn voice_element(&mut self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = &self.views[index];
+        if !matches!(view.message.content, zapfast::model::Content::Audio { .. }) {
+            return None;
+        }
+        let id = view.id().to_owned();
+        let row = match self.voices.get(&id) {
+            Some(row) => row.clone(),
+            None => {
+                let (store, conversation) = (self.store.clone(), self.conversation.clone());
+                let voice = store.read(cx).voice.clone();
+                let message = id.clone();
+                let row = cx.new(|cx| VoiceRow::new(store, conversation, voice, message, cx));
+                self.voices.insert(id, row.clone());
+                row
+            }
+        };
+        Some(zapfast_gpui_media::cached(&row, voice_row::SIZE).into_any_element())
+    }
+
+    /// The control of message `id`, once it has been drawn (tests).
+    #[cfg(test)]
+    pub fn voice_row(&self, id: &str) -> Option<&Entity<VoiceRow>> {
+        self.voices.get(id)
+    }
+
     // ----- rows --------------------------------------------------------------
 
     fn render_row(&mut self, ix: usize, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -895,6 +931,7 @@ impl ConversationView {
         let picture = self
             .media
             .element(index, &self.views[index], progress, palette, cx);
+        let voice = self.voice_element(index, cx);
         let me = self.store.read(cx).session.read(cx).me.clone();
         let view = &self.views[index];
         let outgoing = view.outgoing();
@@ -979,6 +1016,8 @@ impl ConversationView {
         }
         if let Some(picture) = picture {
             bubble = bubble.child(div().mt(px(2.)).mb(px(3.)).child(picture));
+        } else if let Some(voice) = voice {
+            bubble = bubble.child(div().mt(px(2.)).mb(px(3.)).child(voice));
         } else if let Some(chip) = &view.chip {
             bubble = bubble.child(
                 div()
@@ -1544,7 +1583,7 @@ mod tests {
     use crate::views::avatar::Avatars;
     use crate::views::panel::ChatPanel;
     use crate::views::testing::{Demo, launch};
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
 
     struct Open {
         demo: Demo,
@@ -1721,6 +1760,68 @@ mod tests {
         // What was typed since stays.
         refuse(ANA, "outra", cx);
         assert_eq!(value(cx), "não saiu");
+    }
+
+    #[gpui::test]
+    fn a_voice_message_draws_a_control_that_downloads_the_file_then_plays_it(
+        cx: &mut TestAppContext,
+    ) {
+        use zapfast::model::Content;
+        let (open, cx) = open(cx, ANA);
+        // Ana's voice message is older than the first page: page it in.
+        let id = "0-030";
+        assert!(
+            open.view
+                .read_with(cx, |view, _| view.voice_row(id).is_none())
+        );
+        open.view.update(cx, |view, cx| view.jump_to_id(id, cx));
+        settle(cx);
+        settle(cx);
+        let row = open
+            .view
+            .read_with(cx, |view, _| view.voice_row(id).cloned())
+            .expect("the control was drawn with its row");
+        let path_of = |cx: &mut VisualTestContext| {
+            open.demo.store.update(cx, |store, cx| {
+                store
+                    .conversation(ANA, cx)
+                    .read(cx)
+                    .message(id)
+                    .and_then(|m| m.content.media().and_then(|media| media.path.clone()))
+            })
+        };
+        assert!(matches!(
+            open.demo.store.update(cx, |s, cx| s
+                .conversation(ANA, cx)
+                .read(cx)
+                .message(id)
+                .map(|m| m.content.clone())),
+            Some(Content::Audio {
+                voice_note: true,
+                ..
+            })
+        ));
+        assert!(path_of(cx).is_none(), "not downloaded yet");
+
+        // A click asks for the file and waits for it; once it is there the
+        // player has it, and the click's wait is over.
+        row.update(cx, |row, cx| row.click(cx));
+        assert!(row.read_with(cx, |row, _| row.waiting_for_file()));
+        settle(cx);
+        assert!(path_of(cx).is_some(), "the demo answered the download");
+        assert!(!row.read_with(cx, |row, _| row.waiting_for_file()));
+        let asked = |cx: &mut VisualTestContext| {
+            open.demo
+                .store
+                .read_with(cx, |store, cx| store.voice.read(cx).requests())
+        };
+        assert_eq!(asked(cx), [id], "the player was handed the clip");
+        // With the file there, a click plays or pauses it, without asking again.
+        row.update(cx, |row, cx| row.click(cx));
+        assert_eq!(asked(cx), [id, id]);
+        assert!(!row.read_with(cx, |row, _| row.waiting_for_file()));
+        // The control draws in each of its states without failing.
+        settle(cx);
     }
 
     #[gpui::test]

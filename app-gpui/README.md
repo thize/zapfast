@@ -89,7 +89,7 @@ Automated runs (`--bench`, `--snapshot`) never take focus: macOS Accessory polic
 
 ## Left for later
 
-- Sound: a video plays muted (the core's AAC and stretch pipeline is private to `src/video.rs`); voice messages, audio and documents are still chips.
+- Sound: a video plays muted (the core's AAC and stretch pipeline is private to `src/video.rs`); documents are still chips. Voice messages and audio files play (see `src/views/README.md`); seeking by clicking the waveform, playing on to the next voice message and recording are not done.
 - A round video message is drawn as a circle, and a video can be played in the viewer too: neither is done.
 - Settings that need the egui app's machinery: custom themes, wallpaper choices, the app lock, per-chat notification limits, sounds for notifications, "Enter sends", the download folder, a proxy.
 - Scrolling to the announced message when a notification is clicked (it opens the chat). A notice for `StoreEvent::Error`/`Info`/`SendRefused` shows at the bottom of the window for 5 s (`src/views/toast.rs`, one sleeping timer per notice).

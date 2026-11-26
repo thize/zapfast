@@ -24,6 +24,7 @@ pub mod settings;
 pub mod timefmt;
 pub mod toast;
 pub mod viewer;
+pub mod voice_row;
 
 #[cfg(test)]
 pub(crate) mod testing;

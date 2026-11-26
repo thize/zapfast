@@ -13,18 +13,19 @@
 //! in `--demo` and in tests, so the same code runs in all of them.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, Subscription};
 use zapfast::backend::{Command, Event, Refusal, Unsent};
-use zapfast::model::{Chat, ChatId, MediaState, Message, ReplyTarget, Upload, phone_of};
+use zapfast::model::{Chat, ChatId, Content, MediaState, Message, ReplyTarget, Upload, phone_of};
 
 use super::chats::ChatList;
 use super::contacts::Contacts;
 use super::conversation::Conversation;
 use super::session::{Me, Session};
 use super::settings::{AppSettings, SettingsEvent};
+use super::voice::Voice;
 
 /// Where commands go. The real one is the backend (see `bridge`); a demo's
 /// answers events through the same bridge.
@@ -78,6 +79,10 @@ pub struct Store {
     pub chats: Entity<ChatList>,
     /// The people the account has a name for, for starting new chats.
     pub contacts: Entity<Contacts>,
+    /// The player of voice messages and audio, one clip at a time.
+    pub voice: Entity<Voice>,
+    /// The voice messages whose played receipt was sent in this run.
+    played: HashSet<String>,
     conversations: HashMap<ChatId, Entity<Conversation>>,
     sink: Rc<dyn CommandSink>,
     /// Whether the window is the one the reader is looking at: a chat read in
@@ -111,6 +116,8 @@ impl Store {
             session: cx.new(|_| Session::default()),
             chats: cx.new(|_| ChatList::default()),
             contacts: cx.new(|_| Contacts::default()),
+            voice: cx.new(Voice::new),
+            played: HashSet::new(),
             conversations: HashMap::new(),
             sink,
             window_active: true,
@@ -581,6 +588,40 @@ impl Store {
             });
         }
         self.open_chat(Some(id.to_owned()), cx);
+    }
+
+    /// Tells the sender their voice message was played, the first time this
+    /// run it is. Our own messages and other audio send nothing; with read
+    /// receipts off the worker holds the receipt back.
+    pub fn mark_played(&mut self, chat: &str, message: &str, cx: &mut Context<Self>) {
+        let Some(conversation) = self.conversations.get(chat).cloned() else {
+            return;
+        };
+        let sender = conversation.read_with(cx, |c, _| {
+            c.message(message)
+                .filter(|m| {
+                    !m.from_me
+                        && matches!(
+                            m.content,
+                            Content::Audio {
+                                voice_note: true,
+                                ..
+                            }
+                        )
+                })
+                .map(|m| m.sender.clone())
+        });
+        let Some(sender) = sender else {
+            return;
+        };
+        if self.played.insert(message.to_owned()) {
+            self.sink.send(Command::MarkPlayed {
+                chat: chat.to_owned(),
+                message: message.to_owned(),
+                sender,
+                receipts: self.send_read_receipts,
+            });
+        }
     }
 
     /// Mutes a chat until `until` (`Some(0)` always, `None` unmutes): in the
@@ -1137,6 +1178,63 @@ mod tests {
                 "info fyi".to_owned(),
                 "refused Offline".to_owned(),
             ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_voice_message_is_reported_played_once_and_only_when_it_is_incoming(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        let voice = |id: &str, from_me: bool, voice_note: bool| {
+            let mut message = message(id, 10);
+            message.from_me = from_me;
+            message.content = Content::Audio {
+                media: zapfast::model::Media {
+                    mime: "audio/ogg".into(),
+                    size: 1,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: None,
+                    state: Default::default(),
+                },
+                seconds: Some(3),
+                voice_note,
+                waveform: Vec::new(),
+            };
+            message
+        };
+        apply(
+            &store,
+            Event::Messages {
+                chat: CHAT.into(),
+                messages: vec![
+                    voice("in", false, true),
+                    voice("mine", true, true),
+                    voice("file", false, false),
+                    message("text", 20),
+                ],
+                older: false,
+                complete: true,
+            },
+            cx,
+        );
+        sink.take();
+        store.update(cx, |store, cx| {
+            for id in ["in", "in", "mine", "file", "text", "missing"] {
+                store.mark_played(CHAT, id, cx);
+            }
+        });
+        let sent = sink.take();
+        assert!(
+            matches!(
+                &sent[..],
+                [Command::MarkPlayed { chat, message, receipts: true, .. }]
+                    if chat == CHAT && message == "in"
+            ),
+            "{sent:?}"
         );
     }
 

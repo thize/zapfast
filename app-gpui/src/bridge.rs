@@ -78,7 +78,7 @@ impl Injector {
 
 /// A [`Waker`] that wakes `wake`, and does the delayed kind on a thread that
 /// sleeps once.
-fn waker(wake: UnboundedSender<()>) -> Waker {
+pub(crate) fn waker(wake: UnboundedSender<()>) -> Waker {
     let later = wake.clone();
     Waker::new(
         move || {
