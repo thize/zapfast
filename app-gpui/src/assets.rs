@@ -65,6 +65,13 @@ const FILES: &[(&str, &[u8])] = &[
     local!("zoom-out.svg"),
     local!("chevron-right.svg"),
     zapfast!("qr-code.svg"),
+    // Calls.
+    zapfast!("phone-off.svg"),
+    zapfast!("phone-incoming.svg"),
+    zapfast!("phone-outgoing.svg"),
+    zapfast!("phone-missed.svg"),
+    zapfast!("mic-off.svg"),
+    zapfast!("video-off.svg"),
     // The chat wallpaper and the app logo.
     (
         "wallpaper.svg",

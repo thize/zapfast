@@ -26,6 +26,8 @@ pub enum ChatListViewEvent {
     OpenSettings,
     /// The plus button was pressed: show the new-chat page.
     NewChat,
+    /// The phone button was pressed: show the call history.
+    Calls,
 }
 
 impl gpui::EventEmitter<ChatListViewEvent> for ChatListView {}
@@ -318,6 +320,11 @@ impl Render for ChatListView {
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(ChatListViewEvent::NewChat)
                                     })),
+                            )
+                            .child(
+                                header_button("calls", "Chamadas", "icons/phone.svg", p).on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(ChatListViewEvent::Calls)),
+                                ),
                             )
                             .child(
                                 header_button("menu", "Configurações", "icons/ellipsis.svg", p)

@@ -20,6 +20,8 @@ use crate::state::{
 };
 use crate::ui::{ActivePalette, palette};
 use crate::views::avatar::Avatars;
+use crate::views::call::CallScreen;
+use crate::views::call_log::{CallLogEvent, CallLogPage};
 use crate::views::chat_list::{ChatListView, ChatListViewEvent};
 use crate::views::login::LoginView;
 use crate::views::new_chat::{NewChat, NewChatEvent};
@@ -93,6 +95,12 @@ pub struct Shell {
     /// The new-chat page, over the chat list while it is open.
     new_chat: Option<Entity<NewChat>>,
     _new_chat_events: Option<Subscription>,
+    /// The call: a card while it rings, a screen over the window otherwise.
+    call_screen: Entity<CallScreen>,
+    call_shown: bool,
+    /// The call history, over the chat list while it is open.
+    call_log: Option<Entity<CallLogPage>>,
+    _call_log_events: Option<Subscription>,
     /// The appearance the window is forced to (`Some(dark)`), `None` to
     /// follow the system: the command line's, else the settings' theme.
     forced: Rc<Cell<Option<bool>>>,
@@ -150,8 +158,22 @@ impl Shell {
             |this, _, event: &ChatListViewEvent, window, cx| match event {
                 ChatListViewEvent::OpenSettings => this.open_settings(window, cx),
                 ChatListViewEvent::NewChat => this.open_new_chat(window, cx),
+                ChatListViewEvent::Calls => this.open_call_log(window, cx),
             },
         );
+        let call_screen = {
+            let (store, avatars) = (store.clone(), avatars.clone());
+            cx.new(|cx| CallScreen::new(store, avatars, cx))
+        };
+        // The shell draws again only when a call comes or goes: the call
+        // screen follows the rest of the call by itself.
+        let on_call = cx.observe(&store.read(cx).calls.clone(), |this, calls, cx| {
+            let shown = calls.read(cx).call().is_some();
+            if shown != this.call_shown {
+                this.call_shown = shown;
+                cx.notify();
+            }
+        });
         // GPUI redraws every view when the window gains or loses focus; the
         // idle benchmark discounts that, and the store reads or leaves a chat
         // unread by whether the window is the one in front.
@@ -204,6 +226,7 @@ impl Shell {
             on_open,
             on_settings,
             on_menu,
+            on_call,
             appearance,
             activation,
         ];
@@ -220,6 +243,10 @@ impl Shell {
             _settings_events: None,
             new_chat: None,
             _new_chat_events: None,
+            call_screen,
+            call_shown: false,
+            call_log: None,
+            _call_log_events: None,
             forced: forced.clone(),
             cli_forced: forced_dark.is_some(),
             _panel_events: None,
@@ -316,6 +343,52 @@ impl Shell {
 
     pub fn new_chat(&self) -> Option<&Entity<NewChat>> {
         self.new_chat.as_ref()
+    }
+
+    /// Opens the call history over the chat list.
+    pub fn open_call_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.call_log.is_some() {
+            return;
+        }
+        let store = self.store.clone();
+        let page = cx.new(|cx| CallLogPage::new(store, cx));
+        self._call_log_events = Some(cx.subscribe_in(
+            &page,
+            window,
+            |this, _, CallLogEvent::Close, window, cx| this.close_call_log(window, cx),
+        ));
+        window.focus(&page.read(cx).focus_handle(cx), cx);
+        self.call_log = Some(page);
+        cx.notify();
+    }
+
+    /// Closes the call history: the open chat, or the shell, has the keys.
+    pub fn close_call_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.call_log.take().is_none() {
+            return;
+        }
+        self._call_log_events = None;
+        match &self.panel {
+            Some(panel) => {
+                let handle = panel.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            None => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn call_log(&self) -> Option<&Entity<CallLogPage>> {
+        self.call_log.as_ref()
+    }
+
+    pub fn call_screen(&self) -> &Entity<CallScreen> {
+        &self.call_screen
+    }
+
+    /// Whether the call screen (or the card of a ringing call) is up.
+    pub fn call_visible(&self) -> bool {
+        self.call_shown
     }
 
     /// Opens the settings page over the window.
@@ -493,11 +566,13 @@ impl Render for Shell {
                     .border_r_1()
                     .border_color(p.outline)
                     .child(self.list.clone())
-                    .children(self.new_chat.clone()),
+                    .children(self.new_chat.clone())
+                    .children(self.call_log.clone()),
             )
             .child(div().flex_1().min_w_0().h_full().child(right))
             .children(self.viewer.clone())
             .children(self.settings_view.clone())
+            .children(self.call_shown.then(|| self.call_screen.clone()))
             .children(self.toast.as_ref().map(|toast| {
                 let shell = cx.entity().downgrade();
                 toast::element(toast, p, move |_, cx| {

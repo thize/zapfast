@@ -168,6 +168,11 @@ fn boot(cli: Cli, real: Option<Real>, cx: &mut App) {
     };
     let store = cx.new(|cx| Store::new(bridge.sink(), cx));
     store.update(cx, |_, cx| bridge.pump(cx)).detach();
+    // A real run rings: a demo or a test never opens the speakers.
+    if settings_file.is_some() {
+        let calls = store.read(cx).calls.clone();
+        calls.update(cx, |calls, _| calls.set_audible(true));
+    }
     // A real run keeps its settings in its own config folder; a demo keeps
     // the defaults in memory and never touches the disk.
     if let Some(path) = settings_file {

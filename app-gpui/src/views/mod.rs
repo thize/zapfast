@@ -5,6 +5,8 @@
 //! [`crate::shell::Shell`].
 
 pub mod avatar;
+pub mod call;
+pub mod call_log;
 pub mod chat_list;
 pub mod clip;
 pub mod composer;

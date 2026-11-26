@@ -330,6 +330,13 @@ impl ChatPanel {
         self.close_menu(cx);
     }
 
+    /// Places a voice or video call to this chat, from the header.
+    pub fn call(&mut self, video: bool, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.place_call(&chat, video, cx));
+    }
+
     /// Closes the chat: the pane goes back to its empty state.
     pub fn close_chat(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.open_chat(None, cx));
@@ -460,6 +467,10 @@ impl Render for ChatPanel {
                 self.avatars
                     .update(cx, |avatars, cx| avatars.get(&path, cx))
             });
+        // A chat takes a call unless it is a group and groups are off.
+        let callable = chat.as_ref().is_none_or(|chat| {
+            chat.kind != ChatKind::Group || zapfast::calls::group_calls_enabled()
+        });
         let reply = self.reply.clone();
         let recording_here = self.is_recording(cx);
         let (staged, uploads) = {
@@ -522,11 +533,14 @@ impl Render for ChatPanel {
                                     .child(SharedString::from(text))
                             })),
                     )
-                    .child(header_button(
-                        "call-video",
-                        "Chamada de vídeo",
-                        "icons/video.svg",
-                    ))
+                    .children(callable.then(|| {
+                        header_button("call-video", "Chamada de vídeo", "icons/video.svg")
+                            .on_click(cx.listener(|this, _, _, cx| this.call(true, cx)))
+                    }))
+                    .children(callable.then(|| {
+                        header_button("call-voice", "Chamada de voz", "icons/phone.svg")
+                            .on_click(cx.listener(|this, _, _, cx| this.call(false, cx)))
+                    }))
                     .child(
                         header_button("search", "Pesquisar", "icons/search.svg").on_click(
                             cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),

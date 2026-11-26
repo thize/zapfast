@@ -2,7 +2,7 @@
 //! with the state. Called once, for a window a person is going to use (not the
 //! benchmarks and snapshots, which must leave nothing on the desktop).
 
-use super::notify::{Notifier, Presence, note_for};
+use super::notify::{Note, Notifier, Presence, note_for};
 use super::tray::{Hub, TrayAction, action_for};
 use crate::state::{ChatList, Store, StoreEvent};
 use crate::ui::locale;
@@ -63,10 +63,28 @@ pub fn install(window: WindowHandle<gpui_component::Root>, store: Entity<Store>,
     cx.subscribe(&store, {
         let store = store.clone();
         move |_, event: &StoreEvent, cx| {
+            let state = store.read(cx);
+            if let StoreEvent::CallRinging {
+                chat,
+                video,
+                caller,
+            } = event
+            {
+                // A call rings in its own sound; the notification says who.
+                if state.settings.read(cx).get().notifications {
+                    let title = state.person_name(chat, cx);
+                    let body = crate::views::call::incoming_text(*video, caller.as_deref());
+                    notifier.borrow_mut().show(Note {
+                        chat: chat.clone(),
+                        title,
+                        body,
+                    });
+                }
+                return;
+            }
             let StoreEvent::Incoming { chat, message } = event else {
                 return;
             };
-            let state = store.read(cx);
             let list = state.chats.read(cx);
             let Some(chat) = list.chat(chat) else {
                 return;
