@@ -14,6 +14,14 @@ pub struct Me {
     pub about: Option<String>,
 }
 
+impl Me {
+    /// Whether `id` (a sender as the model files it) is this account, by phone
+    /// number or by privacy id.
+    pub fn owns(&self, id: &str) -> bool {
+        self.id == id || self.lid.as_deref() == Some(id)
+    }
+}
+
 /// What a view should show when the link changes in a way worth saying.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {

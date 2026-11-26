@@ -9,7 +9,7 @@ use super::viewer::ViewerItem;
 use crate::assets::WALLPAPER_TILE;
 use crate::bench::Stats;
 use crate::palette::Palette;
-use crate::state::{Conversation, ConversationEvent, Store};
+use crate::state::{Conversation, ConversationEvent, Me, Store};
 use crate::ui::{icon, locale, name_color, palette};
 use crate::views::copy::{MessageView, format_selection};
 use crate::views::msgview::{MsgView, quoted_sender};
@@ -863,6 +863,7 @@ impl ConversationView {
         let picture = self
             .media
             .element(index, &self.views[index], progress, palette, cx);
+        let me = self.store.read(cx).session.read(cx).me.clone();
         let view = &self.views[index];
         let outgoing = view.outgoing();
         let group = self.is_group(cx);
@@ -903,7 +904,7 @@ impl ConversationView {
         if let Some(quoted) = &view.message.quoted {
             let locale = locale(cx);
             let target = quoted.id.clone();
-            let sender = quoted_sender(quoted);
+            let sender = quoted_sender(quoted, me.as_ref());
             bubble =
                 bubble.child(
                     div()
@@ -1092,7 +1093,7 @@ impl ConversationView {
         // time and the text (the text itself is a custom `StyledText` element,
         // which exposes nothing), and the description what surrounds it.
         let label = message_label(&view.sender, view.timestamp(), &view_body(view));
-        let description = message_description(view);
+        let description = message_description(view, me.as_ref());
         let mut row = div()
             .id(("message", index))
             .group(group_name.clone())
@@ -1272,12 +1273,12 @@ pub fn message_label(sender: &str, timestamp: i64, text: &str) -> String {
 
 /// The supporting detail read after the label: the message it answers,
 /// reactions, and for outgoing messages whether it was delivered or read.
-pub fn message_description(view: &MsgView) -> Option<String> {
+pub fn message_description(view: &MsgView, me: Option<&Me>) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(quoted) = &view.message.quoted {
         parts.push(format!(
             "Em resposta a {}: {}",
-            quoted_sender(quoted),
+            quoted_sender(quoted, me),
             quoted.summary
         ));
     }
@@ -2027,7 +2028,7 @@ mod tests {
         let mut mine = view.clone();
         mine.message.from_me = true;
         mine.message.status = Delivery::Read;
-        assert!(message_description(&mine).unwrap().ends_with("Lida"));
+        assert!(message_description(&mine, None).unwrap().ends_with("Lida"));
     }
 
     /// The indexes of the messages that carry a picture, sticker or clip.

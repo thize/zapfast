@@ -8,7 +8,7 @@ Login with QR, the chat list and the conversation, in `src/views/`, drawn by `sh
 
 ## Not done
 
-Media (Phase 3: only chips), chat filters, archived, new chat, the `+` and `...` menus, call buttons, in-chat search, message info, forwarding, editing, deleting, starring, emoji picker, attachments, typing and presence, drafts, link previews, mentions, keyboard navigation of the list. A quote of one's own message shows the number instead of "Você" (the quote carries only the sender's id). Times use the system zone after `timefmt::use_system_zone()`, which the app must call (the demo pins UTC and a fixed "now").
+Media (Phase 3: only chips), chat filters, archived, new chat, the `+` and `...` menus, call buttons, in-chat search, message info, forwarding, editing, deleting, starring, emoji picker, attachments, typing and presence, drafts, link previews, mentions, keyboard navigation of the list. A quote of one's own message says "Você" (the quote carries only the sender's id, so it is compared with `Session::me`; until `Event::Me` arrives it shows the number). Times use the system zone after `timefmt::use_system_zone()`, which the app must call (the demo pins UTC and a fixed "now").
 
 ## Manual checklist (macOS)
 

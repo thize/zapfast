@@ -3,6 +3,7 @@
 //! phase does not draw (photo, voice message, ...), and who to name as sender.
 //! Media itself is Phase 3.
 
+use crate::state::session::Me;
 use crate::views::markup::{self, Parsed};
 use gpui::SharedString;
 use zapfast::i18n::Locale;
@@ -70,8 +71,12 @@ pub fn sender_name(message: &Message) -> String {
         .unwrap_or_else(|| message.sender.clone())
 }
 
-/// The name a quote shows for who wrote the quoted message.
-pub fn quoted_sender(quoted: &zapfast::model::Quoted) -> String {
+/// The name a quote shows for who wrote the quoted message: "Você" when `me`
+/// (the linked account, once known) wrote it.
+pub fn quoted_sender(quoted: &zapfast::model::Quoted, me: Option<&Me>) -> String {
+    if me.is_some_and(|me| me.owns(&quoted.sender)) {
+        return SELF_NAME.to_owned();
+    }
     quoted
         .sender_name
         .clone()
@@ -215,6 +220,42 @@ mod tests {
             path: None,
             state: MediaState::default(),
         }
+    }
+
+    fn quote_by(sender: &str, name: Option<&str>) -> zapfast::model::Quoted {
+        zapfast::model::Quoted {
+            chat: None,
+            id: "q1".into(),
+            sender: sender.into(),
+            sender_name: name.map(str::to_owned),
+            summary: "oi".into(),
+            labelled: None,
+            mentions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_quote_of_our_own_message_says_voce() {
+        let me = Me {
+            id: "5511111111111@s.whatsapp.net".into(),
+            lid: Some("999@lid".into()),
+            name: None,
+            about: None,
+        };
+        // By phone number and by privacy id.
+        for sender in ["5511111111111@s.whatsapp.net", "999@lid"] {
+            assert_eq!(quoted_sender(&quote_by(sender, None), Some(&me)), "Você");
+        }
+        // Someone else keeps their name, or their number.
+        let other = quote_by("5511987654321@s.whatsapp.net", Some("Ana"));
+        assert_eq!(quoted_sender(&other, Some(&me)), "Ana");
+        let unnamed = quote_by("5511987654321@s.whatsapp.net", None);
+        assert_eq!(quoted_sender(&unnamed, Some(&me)), "+5511987654321");
+        // Before the account is known nothing is ours.
+        assert_eq!(
+            quoted_sender(&quote_by("5511111111111@s.whatsapp.net", None), None),
+            "+5511111111111"
+        );
     }
 
     #[test]
