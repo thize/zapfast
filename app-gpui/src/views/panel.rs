@@ -4,6 +4,7 @@
 use super::composer::{Composer, Submit};
 use super::conversation::{ConversationView, ConversationViewEvent, ReplyDraft};
 use super::search::{SearchBar, SearchEvent};
+use super::timefmt;
 use super::viewer::ViewerItem;
 use crate::bench::Stats;
 use crate::state::{ChatList, Conversation, Store, StoreEvent};
@@ -43,6 +44,8 @@ pub struct ChatPanel {
     state: Entity<Conversation>,
     /// The search bar under the header, while the reader has it open.
     search: Option<Entity<SearchBar>>,
+    /// Whether the header's "more" menu is open.
+    menu: bool,
     _search_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -114,6 +117,7 @@ impl ChatPanel {
             reply: None,
             state,
             search: None,
+            menu: false,
             _search_events: None,
             _subscriptions: vec![on_submit, on_reply, on_refused, on_chats, on_avatars],
         }
@@ -159,6 +163,59 @@ impl ChatPanel {
 
     pub fn search_bar(&self) -> Option<&Entity<SearchBar>> {
         self.search.as_ref()
+    }
+
+    // ----- the header's menu ---------------------------------------------------
+
+    pub fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = !self.menu;
+        cx.notify();
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.menu) {
+            cx.notify();
+        }
+    }
+
+    /// Mutes the chat for `seconds` from now, forever for `None`, and the
+    /// menu closes. `unmute` takes it back.
+    pub fn mute(&mut self, seconds: Option<i64>, cx: &mut Context<Self>) {
+        let until = match seconds {
+            Some(seconds) => timefmt::now() + seconds,
+            None => 0,
+        };
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.set_muted(&chat, Some(until), cx));
+        self.close_menu(cx);
+    }
+
+    pub fn unmute(&mut self, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.set_muted(&chat, None, cx));
+        self.close_menu(cx);
+    }
+
+    /// Marks the chat unread and closes it, as WhatsApp does.
+    pub fn mark_unread(&mut self, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        self.store.update(cx, |store, cx| {
+            store.mark_unread(&chat, cx);
+            store.open_chat(None, cx);
+        });
+        self.close_menu(cx);
+    }
+
+    /// Closes the chat: the pane goes back to its empty state.
+    pub fn close_chat(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.open_chat(None, cx));
+        self.close_menu(cx);
     }
 
     /// Sends `text`, quoting the message being answered; the bar goes away
@@ -240,6 +297,7 @@ impl Render for ChatPanel {
         };
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .key_context("Chat")
@@ -289,7 +347,10 @@ impl Render for ChatPanel {
                             cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
                         ),
                     )
-                    .child(header_button("more", "Mais opções", "icons/ellipsis.svg")),
+                    .child(
+                        header_button("more", "Mais opções", "icons/ellipsis.svg")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx))),
+                    ),
             )
             .children(self.search.clone())
             .child(
@@ -364,5 +425,102 @@ impl Render for ChatPanel {
                     )
             }))
             .child(self.composer.clone())
+            .children(self.menu.then(|| {
+                let muted = chat.as_ref().is_some_and(|chat| chat.muted(timefmt::now()));
+                let can_mark = chat.as_ref().is_some_and(|chat| !chat.looks_unread());
+                let item = |id: &'static str, label: &'static str, path: &'static str| {
+                    div()
+                        .id(id)
+                        .role(Role::MenuItem)
+                        .aria_label(label)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .h(px(40.))
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(px(14.5))
+                        .text_color(p.text)
+                        .hover(|s| s.bg(p.surface_hover))
+                        .child(icon(path, 18., p.secondary))
+                        .child(label)
+                };
+                let mut card = div()
+                    .id("chat-menu")
+                    .role(Role::Menu)
+                    .aria_label("Opções da conversa")
+                    .absolute()
+                    .top(px(56.))
+                    .right(px(12.))
+                    .w(px(260.))
+                    .py(px(6.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                if muted {
+                    card = card.child(
+                        item("menu-unmute", "Reativar notificações", "icons/bell.svg")
+                            .on_click(cx.listener(|this, _, _, cx| this.unmute(cx))),
+                    );
+                } else {
+                    card = card
+                        .child(
+                            item(
+                                "menu-mute-8h",
+                                "Silenciar por 8 horas",
+                                "icons/bell-off.svg",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.mute(Some(8 * 3600), cx))),
+                        )
+                        .child(
+                            item(
+                                "menu-mute-week",
+                                "Silenciar por 1 semana",
+                                "icons/bell-off.svg",
+                            )
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.mute(Some(7 * 86_400), cx)),
+                            ),
+                        )
+                        .child(
+                            item("menu-mute-always", "Silenciar sempre", "icons/bell-off.svg")
+                                .on_click(cx.listener(|this, _, _, cx| this.mute(None, cx))),
+                        );
+                }
+                if can_mark {
+                    card = card.child(
+                        item(
+                            "menu-unread",
+                            "Marcar como não lida",
+                            "icons/message-circle.svg",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.mark_unread(cx))),
+                    );
+                }
+                card = card.child(
+                    item("menu-close", "Fechar conversa", "icons/x.svg")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_chat(cx))),
+                );
+                // A click anywhere else closes the menu.
+                div()
+                    .id("chat-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.close_menu(cx)),
+                    )
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.close_menu(cx);
+                        }
+                    }))
+                    .child(card)
+            }))
     }
 }

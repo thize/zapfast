@@ -459,6 +459,27 @@ impl Store {
         }
     }
 
+    /// Mutes a chat until `until` (`Some(0)` always, `None` unmutes): in the
+    /// list at once and on the backend.
+    pub fn set_muted(&mut self, chat: &str, until: Option<i64>, cx: &mut Context<Self>) {
+        if self.chats.read(cx).chat(chat).is_none() {
+            return;
+        }
+        self.chats
+            .update(cx, |list, cx| list.set_muted_locally(chat, until, cx));
+        self.sink.send(Command::SetMuted(chat.to_owned(), until));
+    }
+
+    /// Marks a chat unread, as the phone does for a chat with nothing pending.
+    pub fn mark_unread(&mut self, chat: &str, cx: &mut Context<Self>) {
+        if self
+            .chats
+            .update(cx, |list, cx| list.mark_unread_locally(chat, cx))
+        {
+            self.sink.send(Command::MarkUnread(chat.to_owned()));
+        }
+    }
+
     fn send_mark_read(&self, chat: &str) {
         self.sink.send(Command::MarkRead {
             chat: chat.to_owned(),
@@ -993,6 +1014,39 @@ mod tests {
                 "refused Offline".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn muting_and_marking_unread_show_at_once_and_reach_the_backend(cx: &mut TestAppContext) {
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        let muted_until = |store: &Entity<Store>, cx: &mut TestAppContext| {
+            store.read_with(cx, |s, cx| s.chats.read(cx).chat(CHAT).unwrap().muted_until)
+        };
+        store.update(cx, |store, cx| store.set_muted(CHAT, Some(500), cx));
+        assert_eq!(muted_until(&store, cx), Some(500));
+        store.update(cx, |store, cx| store.set_muted(CHAT, None, cx));
+        assert_eq!(muted_until(&store, cx), None);
+        // A chat that is not in the list is left alone.
+        store.update(cx, |store, cx| store.set_muted("nobody", Some(0), cx));
+        let sent = sink.take();
+        assert!(matches!(
+            &sent[..],
+            [
+                Command::SetMuted(a, Some(500)),
+                Command::SetMuted(b, None),
+            ] if a == CHAT && b == CHAT
+        ));
+
+        store.update(cx, |store, cx| {
+            store.mark_unread(CHAT, cx);
+            // Already looking unread: nothing more to say.
+            store.mark_unread(CHAT, cx);
+        });
+        assert!(store.read_with(cx, |s, cx| {
+            s.chats.read(cx).chat(CHAT).unwrap().marked_unread
+        }));
+        assert!(matches!(&sink.take()[..], [Command::MarkUnread(c)] if c == CHAT));
     }
 
     #[gpui::test]

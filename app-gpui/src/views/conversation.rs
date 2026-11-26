@@ -1722,6 +1722,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_more_menu_mutes_marks_unread_and_closes_the_chat(cx: &mut TestAppContext) {
+        let (open, cx) = open(cx, ANA);
+        let panel = &open.panel;
+        let muted = |cx: &mut VisualTestContext| {
+            open.demo.store.read_with(cx, |s, cx| {
+                s.chats
+                    .read(cx)
+                    .chat(ANA)
+                    .unwrap()
+                    .muted(crate::views::timefmt::now())
+            })
+        };
+        assert!(!muted(cx));
+        panel.update(cx, |panel, cx| panel.toggle_menu(cx));
+        assert!(panel.read_with(cx, |p, _| p.menu_open()));
+        settle(cx);
+
+        panel.update(cx, |panel, cx| panel.mute(Some(8 * 3600), cx));
+        assert!(muted(cx));
+        assert!(
+            !panel.read_with(cx, |p, _| p.menu_open()),
+            "the menu closes"
+        );
+        panel.update(cx, |panel, cx| panel.unmute(cx));
+        assert!(!muted(cx));
+
+        // Marking unread leaves the chat, which then looks unread in the list.
+        open.demo
+            .store
+            .update(cx, |store, cx| store.mark_read(ANA, cx));
+        panel.update(cx, |panel, cx| panel.mark_unread(cx));
+        open.demo.store.read_with(cx, |s, cx| {
+            assert_eq!(s.chats.read(cx).open, None);
+            assert!(s.chats.read(cx).chat(ANA).unwrap().marked_unread);
+        });
+    }
+
+    #[gpui::test]
     fn searching_lists_the_hits_and_a_click_pages_an_old_one_in(cx: &mut TestAppContext) {
         use crate::views::search::SearchEvent;
         let (open, cx) = open(cx, ANA);

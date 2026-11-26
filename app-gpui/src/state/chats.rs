@@ -136,6 +136,30 @@ impl ChatList {
         }
     }
 
+    /// Mutes a chat in the list until `until` (`Some(0)` for always, `None`
+    /// to unmute), before the backend confirms it.
+    pub fn set_muted_locally(&mut self, id: &str, until: Option<i64>, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id)
+            && chat.muted_until != until
+        {
+            chat.muted_until = until;
+            cx.notify();
+        }
+    }
+
+    /// Marks a chat unread in the list (the empty dot), when it has nothing
+    /// pending already. True when it did.
+    pub fn mark_unread_locally(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        match self.chats.iter_mut().find(|chat| chat.id == id) {
+            Some(chat) if !chat.looks_unread() => {
+                chat.marked_unread = true;
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The chat the reader opened, or `None` to close it.
     pub fn open(&mut self, id: Option<ChatId>, cx: &mut Context<Self>) {
         if self.open == id {
