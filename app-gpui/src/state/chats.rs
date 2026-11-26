@@ -23,6 +23,55 @@ pub enum ChatListEvent {
     OpenChatGone(ChatId),
 }
 
+/// The chips under the search box, WhatsApp's: which chats the list shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatFilter {
+    #[default]
+    All,
+    /// Chats that look unread, muted or not.
+    Unread,
+    /// The favorites, in the phone's order after the pinned ones.
+    Favorites,
+    Groups,
+}
+
+impl ChatFilter {
+    pub const ALL: [ChatFilter; 4] = [
+        ChatFilter::All,
+        ChatFilter::Unread,
+        ChatFilter::Favorites,
+        ChatFilter::Groups,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatFilter::All => "Tudo",
+            ChatFilter::Unread => "Não lidas",
+            ChatFilter::Favorites => "Favoritas",
+            ChatFilter::Groups => "Grupos",
+        }
+    }
+
+    /// What the list says when the filter leaves nothing.
+    pub fn empty_text(self) -> &'static str {
+        match self {
+            ChatFilter::All => "Nenhuma conversa",
+            ChatFilter::Unread => "Nenhuma conversa não lida",
+            ChatFilter::Favorites => "Nenhuma conversa favorita",
+            ChatFilter::Groups => "Nenhum grupo",
+        }
+    }
+
+    fn keeps(self, chat: &Chat) -> bool {
+        match self {
+            ChatFilter::All => true,
+            ChatFilter::Unread => chat.looks_unread(),
+            ChatFilter::Favorites => chat.favorite,
+            ChatFilter::Groups => chat.kind == ChatKind::Group,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ChatList {
     chats: Vec<Chat>,
@@ -30,6 +79,8 @@ pub struct ChatList {
     pub open: Option<ChatId>,
     /// The search box's text, as typed.
     pub query: String,
+    /// The chip the reader chose.
+    pub filter: ChatFilter,
     /// Who is typing or recording, per chat: `(sender, activity)`.
     pub typing: HashMap<ChatId, Vec<(String, ChatActivity)>>,
     /// The picture file found for an avatar id, or `None` when it has none.
@@ -114,6 +165,13 @@ impl ChatList {
         }
     }
 
+    pub fn set_filter(&mut self, filter: ChatFilter, cx: &mut Context<Self>) {
+        if self.filter != filter {
+            self.filter = filter;
+            cx.notify();
+        }
+    }
+
     /// Someone started or stopped typing in a chat.
     pub fn set_typing(
         &mut self,
@@ -178,11 +236,17 @@ impl ChatList {
                     || !unlisted_stranger(chat)
             })
             .filter(|chat| needle.is_empty() || matches_query(chat, &needle))
+            .filter(|chat| self.filter.keeps(chat))
             .collect();
+        let favorites = self.filter == ChatFilter::Favorites;
         chats.sort_by(|a, b| {
             b.pinned.cmp(&a.pinned).then_with(|| {
                 if a.pinned && b.pinned {
                     b.pinned_at.cmp(&a.pinned_at).then(a.id.cmp(&b.id))
+                } else if favorites {
+                    a.favorite_position
+                        .cmp(&b.favorite_position)
+                        .then(a.id.cmp(&b.id))
                 } else {
                     b.last_activity.cmp(&a.last_activity).then(a.id.cmp(&b.id))
                 }
@@ -359,6 +423,55 @@ mod tests {
             list.update(cx, |list, cx| list.set_query(query.into(), cx));
             assert_eq!(names(&list, cx), expected, "{query:?}");
         }
+    }
+
+    #[gpui::test]
+    fn the_chips_keep_unread_favorite_and_group_chats(cx: &mut TestAppContext) {
+        let list = cx.new(|_| ChatList::default());
+        let mut unread = chat("1@s.whatsapp.net", "Unread", 10);
+        unread.unread = 2;
+        let mut marked = chat("2@s.whatsapp.net", "Marked", 20);
+        marked.marked_unread = true;
+        let mut late_favorite = chat("3@s.whatsapp.net", "Late favorite", 90);
+        late_favorite.favorite = true;
+        late_favorite.favorite_position = 2;
+        let mut first_favorite = chat("4@s.whatsapp.net", "First favorite", 5);
+        first_favorite.favorite = true;
+        first_favorite.favorite_position = 1;
+        let mut pinned_favorite = chat("5@s.whatsapp.net", "Pinned favorite", 1);
+        pinned_favorite.favorite = true;
+        pinned_favorite.favorite_position = 3;
+        pinned_favorite.pinned = true;
+        let group = chat("120363000000000001@g.us", "Group", 30);
+        list.update(cx, |list, cx| {
+            list.set_chats(
+                vec![
+                    unread,
+                    marked,
+                    late_favorite,
+                    first_favorite,
+                    pinned_favorite,
+                    group,
+                ],
+                cx,
+            )
+        });
+        let show = |filter: ChatFilter, cx: &mut TestAppContext| {
+            list.update(cx, |list, cx| list.set_filter(filter, cx));
+            names(&list, cx)
+        };
+        assert_eq!(show(ChatFilter::All, cx).len(), 6);
+        assert_eq!(show(ChatFilter::Unread, cx), ["Marked", "Unread"]);
+        // The phone's order, the pinned one still first.
+        assert_eq!(
+            show(ChatFilter::Favorites, cx),
+            ["Pinned favorite", "First favorite", "Late favorite"]
+        );
+        assert_eq!(show(ChatFilter::Groups, cx), ["Group"]);
+        // A chip and the search narrow together.
+        list.update(cx, |list, cx| list.set_query("favorite".into(), cx));
+        assert_eq!(show(ChatFilter::Unread, cx), Vec::<String>::new());
+        assert_eq!(show(ChatFilter::Favorites, cx).len(), 3);
     }
 
     #[gpui::test]

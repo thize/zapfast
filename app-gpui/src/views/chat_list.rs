@@ -2,7 +2,7 @@
 //! unread badge, pinned chats first.
 
 use crate::palette::Palette;
-use crate::state::{ChatList, Store};
+use crate::state::{ChatFilter, ChatList, Store};
 use crate::ui::{avatar_picture as avatar, icon, locale, palette};
 use crate::views::avatar::Avatars;
 use crate::views::msgview::preview;
@@ -16,6 +16,8 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use zapfast::model::{Chat, ChatId, Delivery};
 
 pub const ROW_HEIGHT: f32 = 72.0;
+/// The row of filter chips under the search box.
+pub const CHIPS_HEIGHT: f32 = 40.0;
 
 /// What the list asks of the window around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +284,7 @@ impl Render for ChatListView {
         let count = self.visible.len();
         let empty = self.chats.read(cx).chats().is_empty();
         let searching = !self.chats.read(cx).query.trim().is_empty();
+        let current = self.chats.read(cx).filter;
         div()
             .size_full()
             .flex()
@@ -345,6 +348,54 @@ impl Render for ChatListView {
             )
             .child(
                 div()
+                    .id("chat-filters")
+                    .role(Role::Group)
+                    .aria_label("Filtros")
+                    .flex_none()
+                    .h(px(CHIPS_HEIGHT))
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .children(ChatFilter::ALL.into_iter().map(|filter| {
+                        let active = filter == current;
+                        div()
+                            .id(("filter", filter as usize))
+                            .role(Role::Button)
+                            .aria_label(filter.label())
+                            .aria_toggled(if active {
+                                gpui::Toggled::True
+                            } else {
+                                gpui::Toggled::False
+                            })
+                            .flex()
+                            .items_center()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(13.))
+                            .when(active, |chip| {
+                                chip.bg(gpui::Hsla {
+                                    a: 0.22,
+                                    ..p.accent
+                                })
+                                .text_color(p.accent)
+                            })
+                            .when(!active, |chip| {
+                                chip.bg(p.surface)
+                                    .text_color(p.secondary)
+                                    .hover(|s| s.bg(p.surface_hover))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.chats
+                                    .update(cx, |list, cx| list.set_filter(filter, cx))
+                            }))
+                            .child(filter.label())
+                    })),
+            )
+            .child(
+                div()
                     .id("chat-list")
                     .role(Role::List)
                     .aria_label("Conversas")
@@ -360,7 +411,7 @@ impl Render for ChatListView {
                                 } else if empty {
                                     "Carregando conversas…"
                                 } else {
-                                    "Nenhuma conversa"
+                                    current.empty_text()
                                 }),
                         )
                     })
@@ -455,6 +506,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_chips_filter_the_list_and_a_click_chooses_one(cx: &mut TestAppContext) {
+        let (fixture, cx) = list(cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // The chips sit under the title bar (60) and the search box (44), side
+        // by side from the left edge: "Tudo", then "Não lidas".
+        let unread_chip = gpui::point(px(12. + 50. + 6. + 30.), px(60. + 44. + 14.));
+        cx.simulate_click(unread_chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let (filter, shown) = fixture.demo.store.read_with(cx, |store, cx| {
+            let list = store.chats.read(cx);
+            (
+                list.filter,
+                list.visible()
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(filter, ChatFilter::Unread);
+        assert!(!shown.is_empty() && shown.len() < 5, "{shown:?}");
+        assert!(shown.contains(&ANA.to_owned()), "Ana has unread messages");
+        assert_eq!(ids(&fixture, cx), shown);
+
+        fixture.demo.store.update(cx, |store, cx| {
+            store
+                .chats
+                .update(cx, |list, cx| list.set_filter(ChatFilter::Groups, cx))
+        });
+        assert_eq!(
+            ids(&fixture, cx),
+            vec![FAMILY.to_owned(), crate::demo::WORK.to_owned()]
+        );
+    }
+
+    #[gpui::test]
     fn typing_in_the_search_box_filters_the_list(cx: &mut TestAppContext) {
         let (fixture, cx) = list(cx);
         let search = fixture
@@ -475,8 +561,9 @@ mod tests {
             })
         };
         assert!(unread(cx) > 0);
-        // Title bar 60, search 44, then rows of 72 points: the second row.
-        let at = gpui::point(px(120.), px(60. + 44. + ROW_HEIGHT * 1.5));
+        // Title bar 60, search 44, the chips, then rows of 72 points: the
+        // second row.
+        let at = gpui::point(px(120.), px(60. + 44. + CHIPS_HEIGHT + ROW_HEIGHT * 1.5));
         cx.simulate_click(at, gpui::Modifiers::none());
         cx.run_until_parked();
         let open = fixture

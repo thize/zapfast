@@ -8,7 +8,7 @@ pub mod session;
 pub mod settings;
 pub mod store;
 
-pub use chats::{ChatList, ChatListEvent};
+pub use chats::{ChatFilter, ChatList, ChatListEvent};
 pub use conversation::{ChatSearch, Conversation, ConversationEvent};
 pub use qr::QrModules;
 pub use session::{Me, PairingMethod, Session, SessionEvent};
