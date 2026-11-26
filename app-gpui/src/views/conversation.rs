@@ -1722,6 +1722,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_emoji_panel_types_into_the_box_remembers_and_searches(cx: &mut TestAppContext) {
+        use crate::views::emoji_picker::Row;
+        let (open, cx) = open(cx, ANA);
+        let composer = open
+            .panel
+            .read_with(cx, |panel, cx| panel.composer().read(cx).state().clone());
+        let toggle = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                open.panel
+                    .update(cx, |panel, cx| panel.toggle_emoji(window, cx))
+            });
+            settle(cx);
+            open.panel
+                .read_with(cx, |panel, _| panel.emoji_picker().cloned())
+        };
+        let picker = toggle(cx).expect("the panel opened");
+
+        // A pick types at the caret, and the panel stays for more.
+        picker.update(cx, |picker, cx| picker.pick("🙏", cx));
+        picker.update(cx, |picker, cx| picker.pick("😂", cx));
+        assert_eq!(
+            composer.read_with(cx, |state, _| state.value().to_string()),
+            "🙏😂"
+        );
+        assert!(toggle(cx).is_none(), "the button closes it");
+
+        // Opened again, the ones used lead the list, newest first.
+        let picker = toggle(cx).expect("opened again");
+        let rows = picker.read_with(cx, |picker, _| picker.rows().to_vec());
+        assert_eq!(rows[0], Row::Header("Recentes"));
+        assert_eq!(rows[1], Row::Emoji(vec!["😂", "🙏"]));
+
+        // The search box has the focus: typing narrows the list.
+        cx.simulate_input("heart");
+        cx.run_until_parked();
+        let rows = picker.read_with(cx, |picker, _| picker.rows().to_vec());
+        assert_eq!(rows[0], Row::Header("Resultados"));
+        settle(cx);
+
+        // Escape leaves it, and the caret goes back to the box.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(open.panel.read_with(cx, |p, _| p.emoji_picker().is_none()));
+    }
+
+    #[gpui::test]
     fn the_more_menu_mutes_marks_unread_and_closes_the_chat(cx: &mut TestAppContext) {
         let (open, cx) = open(cx, ANA);
         let panel = &open.panel;

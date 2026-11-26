@@ -10,6 +10,7 @@ pub mod clip;
 pub mod composer;
 pub mod conversation;
 pub mod copy;
+pub mod emoji_picker;
 pub mod login;
 pub mod markup;
 pub mod media;

@@ -44,6 +44,8 @@ log = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 jiff = "0.2"
 unicode-segmentation = "1"
+# Unicode's emoji list (names, groups, versions), at the version the root uses.
+emojis = "0.9"
 # ZapFast's platform crates, at the tag the root declares. This app opens its
 # own single-instance slot and login item through them instead of going
 # through zapfast's modules, which carry ZapFast's names.

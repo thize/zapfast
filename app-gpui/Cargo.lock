@@ -11627,6 +11627,7 @@ name = "zapfast-gpui"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "emojis",
  "fastframe-autostart",
  "fastframe-dock",
  "fastframe-instance",

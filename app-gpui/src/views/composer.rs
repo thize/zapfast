@@ -14,12 +14,16 @@ pub const MAX_ROWS: usize = 6;
 /// Emitted when the user presses Enter on a non-empty message.
 pub struct Submit(pub String);
 
+/// Emitted when the emoji button is pressed: the pane shows or hides the panel.
+pub struct ToggleEmoji;
+
 pub struct Composer {
     state: Entity<TextareaState>,
     _subscription: Subscription,
 }
 
 impl EventEmitter<Submit> for Composer {}
+impl EventEmitter<ToggleEmoji> for Composer {}
 
 impl Composer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -53,6 +57,13 @@ impl Composer {
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
         state.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// Types `text` at the caret, as the keyboard would (the emoji panel's).
+    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, cx| state.insert(text.to_owned(), window, cx));
+        cx.notify();
     }
 
     /// Puts back the text of a refused send, unless something new was typed
@@ -119,7 +130,11 @@ impl Render for Composer {
             .bg(p.panel)
             .border_t_1()
             .border_color(p.outline)
-            .child(button("emoji", "Emoji", "icons/smile.svg"))
+            .child(
+                button("emoji", "Emoji", "icons/smile.svg")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleEmoji))),
+            )
             .child(button("attach", "Anexar", "icons/paperclip.svg"))
             .child(
                 // No accessibility wrapper: gpui-component's Textarea already

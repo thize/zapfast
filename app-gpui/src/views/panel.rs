@@ -1,8 +1,9 @@
 //! The right-hand pane for an open chat: header, messages, the reply bar and
 //! the composer.
 
-use super::composer::{Composer, Submit};
+use super::composer::{Composer, Submit, ToggleEmoji};
 use super::conversation::{ConversationView, ConversationViewEvent, ReplyDraft};
+use super::emoji_picker::{EmojiEvent, EmojiPicker};
 use super::search::{SearchBar, SearchEvent};
 use super::timefmt;
 use super::viewer::ViewerItem;
@@ -46,6 +47,9 @@ pub struct ChatPanel {
     search: Option<Entity<SearchBar>>,
     /// Whether the header's "more" menu is open.
     menu: bool,
+    /// The emoji panel above the composer, while the reader has it open.
+    emoji: Option<Entity<EmojiPicker>>,
+    _emoji_events: Option<Subscription>,
     _search_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -70,6 +74,10 @@ impl ChatPanel {
         let on_submit = cx.subscribe(&composer, |this, _, Submit(text), cx| {
             this.send(text.clone(), cx);
         });
+        let on_toggle_emoji =
+            cx.subscribe_in(&composer, window, |this, _, _: &ToggleEmoji, window, cx| {
+                this.toggle_emoji(window, cx)
+            });
         // Choosing to reply puts the caret in the box; the bar itself is drawn
         // from the draft.
         let on_reply = cx.subscribe_in(
@@ -118,9 +126,59 @@ impl ChatPanel {
             state,
             search: None,
             menu: false,
+            emoji: None,
+            _emoji_events: None,
             _search_events: None,
-            _subscriptions: vec![on_submit, on_reply, on_refused, on_chats, on_avatars],
+            _subscriptions: vec![
+                on_submit,
+                on_toggle_emoji,
+                on_reply,
+                on_refused,
+                on_chats,
+                on_avatars,
+            ],
         }
+    }
+
+    /// Opens the emoji panel above the composer, or closes it when open.
+    pub fn toggle_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.emoji.is_some() {
+            return self.close_emoji(window, cx);
+        }
+        let picker = cx.new(|cx| EmojiPicker::new(window, cx));
+        self._emoji_events = Some(cx.subscribe_in(
+            &picker,
+            window,
+            |this, _, event: &EmojiEvent, window, cx| match event {
+                EmojiEvent::Picked(text) => {
+                    this.composer
+                        .update(cx, |composer, cx| composer.insert(text, window, cx));
+                }
+                EmojiEvent::Close => this.close_emoji(window, cx),
+            },
+        ));
+        picker.update(cx, |picker, cx| {
+            picker
+                .input()
+                .update(cx, |input, cx| input.focus(window, cx))
+        });
+        self.emoji = Some(picker);
+        cx.notify();
+    }
+
+    /// Closes the emoji panel and puts the caret back in the message box.
+    pub fn close_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.emoji.take().is_none() {
+            return;
+        }
+        self._emoji_events = None;
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn emoji_picker(&self) -> Option<&Entity<EmojiPicker>> {
+        self.emoji.as_ref()
     }
 
     /// Opens the search bar under the header, or closes it when open.
@@ -424,6 +482,7 @@ impl Render for ChatPanel {
                             .child(icon("icons/x.svg", 20., p.secondary)),
                     )
             }))
+            .children(self.emoji.clone())
             .child(self.composer.clone())
             .children(self.menu.then(|| {
                 let muted = chat.as_ref().is_some_and(|chat| chat.muted(timefmt::now()));
