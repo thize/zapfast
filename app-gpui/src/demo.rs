@@ -8,6 +8,8 @@
 //! (a page of history, a delivery tick, a reaction), so the screens built on it
 //! never learn they are not talking to WhatsApp.
 
+mod calls;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -442,6 +444,8 @@ pub fn unlinked(injector: &Injector) {
     }));
 }
 
+pub use calls::{frame as call_frame, incoming_call, log as call_log};
+
 /// The pairing code the demo answers a phone number with.
 pub const PAIR_CODE: &str = "ZAPF7K2Q";
 
@@ -465,6 +469,7 @@ pub fn portrait(id: &str) -> Option<std::path::PathBuf> {
 pub struct Responder {
     injector: Injector,
     world: RefCell<World>,
+    calls: calls::Script,
 }
 
 struct World {
@@ -487,6 +492,7 @@ impl Responder {
                 messages,
                 sent: 0,
             }),
+            calls: calls::Script::default(),
         }
     }
 
@@ -805,9 +811,9 @@ impl CommandSink for Responder {
                     pairing_phone: Some(phone),
                 }));
             }
-            // History from the phone, the updater and the rest: nothing to
-            // answer in a demo.
-            _ => {}
+            // The calls have a script of their own; History from the phone,
+            // the updater and the rest: nothing to answer in a demo.
+            command => self.calls.respond(&self.injector, command),
         }
     }
 }
