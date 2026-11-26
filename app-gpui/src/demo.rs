@@ -471,6 +471,8 @@ struct World {
     chats: Vec<Chat>,
     messages: HashMap<ChatId, Vec<Message>>,
     sent: u32,
+    /// The starred messages and the time of each star.
+    stars: HashMap<(ChatId, String), i64>,
 }
 
 impl Responder {
@@ -486,6 +488,7 @@ impl Responder {
                 chats,
                 messages,
                 sent: 0,
+                stars: HashMap::new(),
             }),
         }
     }
@@ -703,6 +706,45 @@ impl Responder {
         }
     }
 
+    /// The phone's answer to a star: the message's mark, and the list.
+    fn star(&self, chat: &str, message: &str, starred: bool) {
+        {
+            let mut world = self.world.borrow_mut();
+            let at = NOW + i64::from(world.stars.len() as u32);
+            if starred {
+                world
+                    .stars
+                    .insert((chat.to_owned(), message.to_owned()), at);
+            } else {
+                world.stars.remove(&(chat.to_owned(), message.to_owned()));
+            }
+        }
+        self.injector.send(Event::StarChanged {
+            chat: chat.to_owned(),
+            message: message.to_owned(),
+            starred,
+            local: true,
+        });
+    }
+
+    /// Every starred message, the latest star first.
+    fn send_starred(&self) {
+        let world = self.world.borrow();
+        let mut list: Vec<zapfast::archive::Starred> = world
+            .stars
+            .iter()
+            .filter_map(|((chat, id), at)| {
+                let message = world.messages.get(chat)?.iter().find(|m| &m.id == id)?;
+                Some(zapfast::archive::Starred {
+                    message: message.clone(),
+                    starred_at: *at,
+                })
+            })
+            .collect();
+        list.sort_by_key(|item| std::cmp::Reverse((item.starred_at, item.message.id.clone())));
+        self.injector.send(Event::StarredList(list));
+    }
+
     fn react(&self, chat: &str, message: &str, emoji: &str) {
         let updated = {
             let mut world = self.world.borrow_mut();
@@ -753,6 +795,12 @@ impl CommandSink for Responder {
                 quoting,
                 ..
             } => self.send_text(&chat, &text, quoting),
+            Command::SetStar {
+                chat,
+                message,
+                starred,
+            } => self.star(&chat, &message, starred),
+            Command::LoadStarred => self.send_starred(),
             Command::SetArchived(chat, archived) => {
                 // The phone confirms with the chat as it is now.
                 let updated = {

@@ -45,6 +45,9 @@ const FILES: &[(&str, &[u8])] = &[
     zapfast!("bell.svg"),
     zapfast!("bell-off.svg"),
     zapfast!("archive.svg"),
+    zapfast!("star.svg"),
+    zapfast!("star-off.svg"),
+    zapfast!("star-fill.svg"),
     // The rest of the Lucide icons ZapFast ships through fastframe-icons.
     local!("search.svg"),
     local!("mic.svg"),

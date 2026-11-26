@@ -523,6 +523,20 @@ impl ConversationView {
         self.open_menu(message, kind, at, cx);
     }
 
+    /// Stars message `index`, or takes the star back; the mark follows the
+    /// phone's confirmation.
+    pub fn toggle_star(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(view) = self.views.get(index) {
+            let id = view.id().to_owned();
+            let starred = self.conversation.read(cx).starred.contains(&id);
+            let chat = self.chat.clone();
+            self.store
+                .update(cx, |store, cx| store.set_star(&chat, &id, !starred, cx));
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
     fn copy_message(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(view) = self.views.get(index) {
             let text = if view.text().is_empty() {
@@ -933,6 +947,11 @@ impl ConversationView {
             .element(index, &self.views[index], progress, palette, cx);
         let voice = self.voice_element(index, cx);
         let me = self.store.read(cx).session.read(cx).me.clone();
+        let starred = self
+            .conversation
+            .read(cx)
+            .starred
+            .contains(self.views[index].id());
         let view = &self.views[index];
         let outgoing = view.outgoing();
         let group = self.is_group(cx);
@@ -1060,6 +1079,9 @@ impl ConversationView {
                 .text_size(px(11.))
                 .text_color(palette.secondary)
                 .when(view.message.edited, |footer| footer.child("editada"))
+                .when(starred, |footer| {
+                    footer.child(icon("icons/star-fill.svg", 11., palette.secondary))
+                })
                 .child(SharedString::from(timefmt::clock(view.timestamp())))
                 .when(outgoing, |footer| {
                     let (path, color) = match view.message.status {
@@ -1213,6 +1235,10 @@ impl ConversationView {
             .get(index)
             .and_then(|v| v.message.reactions.iter().find(|r| r.from_me))
             .map(|r| r.emoji.clone());
+        let starred = self
+            .views
+            .get(index)
+            .is_some_and(|v| self.conversation.read(cx).starred.contains(v.id()));
         let panel = div()
             .absolute()
             .left(local.x)
@@ -1294,6 +1320,18 @@ impl ConversationView {
                         item("menu-copy", "Copiar", "icons/copy.svg").on_click(
                             cx.listener(move |this, _, _, cx| this.copy_message(index, cx)),
                         ),
+                    )
+                    .child(
+                        item(
+                            "menu-star",
+                            if starred { "Desfavoritar" } else { "Favoritar" },
+                            if starred {
+                                "icons/star-off.svg"
+                            } else {
+                                "icons/star.svg"
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_star(index, cx))),
                     )
                     .into_any_element()
             }

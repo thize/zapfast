@@ -26,6 +26,7 @@ use super::conversation::Conversation;
 use super::recording::Recording;
 use super::session::{Me, Session};
 use super::settings::{AppSettings, SettingsEvent};
+use super::starred::StarredMessages;
 use super::voice::Voice;
 
 /// Where commands go. The real one is the backend (see `bridge`); a demo's
@@ -84,6 +85,8 @@ pub struct Store {
     pub voice: Entity<Voice>,
     /// The voice message being recorded, if any.
     pub recording: Entity<Recording>,
+    /// Every starred message, for the page that lists them.
+    pub starred: Entity<StarredMessages>,
     /// The voice messages whose played receipt was sent in this run.
     played: HashSet<String>,
     conversations: HashMap<ChatId, Entity<Conversation>>,
@@ -121,6 +124,7 @@ impl Store {
             contacts: cx.new(|_| Contacts::default()),
             voice: cx.new(Voice::new),
             recording: cx.new(Recording::new),
+            starred: cx.new(|_| StarredMessages::default()),
             played: HashSet::new(),
             conversations: HashMap::new(),
             sink,
@@ -309,6 +313,24 @@ impl Store {
                     }
                 }
             }
+            Event::Stars { chat, ids } => {
+                let conversation = self.conversation(&chat, cx);
+                conversation.update(cx, |c, cx| c.set_stars(ids, cx));
+            }
+            Event::StarChanged {
+                chat,
+                message,
+                starred,
+                ..
+            } => {
+                let conversation = self.conversation(&chat, cx);
+                conversation.update(cx, |c, cx| c.set_star(&message, starred, cx));
+                if !starred {
+                    self.starred
+                        .update(cx, |list, cx| list.remove(&chat, &message, cx));
+                }
+            }
+            Event::StarredList(items) => self.starred.update(cx, |list, cx| list.set(items, cx)),
             Event::Contacts(contacts) => self
                 .contacts
                 .update(cx, |known, cx| known.upsert(contacts, cx)),
@@ -666,6 +688,28 @@ impl Store {
                 receipts: self.send_read_receipts,
             });
         }
+    }
+
+    /// Stars or unstars a message on the phone; the mark changes when its
+    /// confirmation (`Event::StarChanged`) arrives.
+    pub fn set_star(&mut self, chat: &str, message: &str, starred: bool, cx: &mut Context<Self>) {
+        let already = self
+            .conversations
+            .get(chat)
+            .is_some_and(|c| c.read(cx).starred.contains(message));
+        if already != starred {
+            self.sink.send(Command::SetStar {
+                chat: chat.to_owned(),
+                message: message.to_owned(),
+                starred,
+            });
+        }
+    }
+
+    /// Asks for the list of every starred message, for the page.
+    pub fn load_starred(&mut self, cx: &mut Context<Self>) {
+        self.starred.update(cx, |list, cx| list.expect_reload(cx));
+        self.sink.send(Command::LoadStarred);
     }
 
     /// Archives or unarchives a chat on the phone. The list changes when the
@@ -1238,6 +1282,62 @@ mod tests {
                 "refused Offline".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn stars_are_asked_of_the_phone_and_marked_when_it_confirms(cx: &mut TestAppContext) {
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        let marked = |store: &Entity<Store>, cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| {
+                store.conversation(CHAT, cx).read(cx).starred.contains("m1")
+            })
+        };
+        sink.take();
+        store.update(cx, |store, cx| store.set_star(CHAT, "m1", true, cx));
+        assert!(matches!(
+            &sink.take()[..],
+            [Command::SetStar { chat, message, starred: true }] if chat == CHAT && message == "m1"
+        ));
+        assert!(!marked(&store, cx), "not before the phone says so");
+        let changed = |starred| Event::StarChanged {
+            chat: CHAT.into(),
+            message: "m1".into(),
+            starred,
+            local: true,
+        };
+        apply(&store, changed(true), cx);
+        assert!(marked(&store, cx));
+        // Asking for what already is asks nothing.
+        store.update(cx, |store, cx| store.set_star(CHAT, "m1", true, cx));
+        assert!(sink.take().is_empty());
+        // The page's list leaves a message that lost its star at once.
+        let starred = |id: &str| zapfast::archive::Starred {
+            message: message(id, 10),
+            starred_at: 1,
+        };
+        apply(
+            &store,
+            Event::StarredList(vec![starred("m1"), starred("m2")]),
+            cx,
+        );
+        let count = |store: &Entity<Store>, cx: &mut TestAppContext| {
+            store.read_with(cx, |s, cx| s.starred.read(cx).items().len())
+        };
+        assert_eq!(count(&store, cx), 2);
+        apply(&store, changed(false), cx);
+        assert!(!marked(&store, cx));
+        assert_eq!(count(&store, cx), 1);
+        // The archive's list of one chat marks them all at once.
+        apply(
+            &store,
+            Event::Stars {
+                chat: CHAT.into(),
+                ids: vec!["m1".into(), "m3".into()],
+            },
+            cx,
+        );
+        assert!(marked(&store, cx));
     }
 
     #[gpui::test]

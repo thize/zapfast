@@ -103,6 +103,8 @@ pub struct Conversation {
     pub staged: Option<Staged>,
     /// Files going out from this chat, with how far each is.
     pub uploads: Vec<zapfast::model::Upload>,
+    /// The ids of this chat's starred messages, for the mark in the bubble.
+    pub starred: std::collections::HashSet<String>,
 }
 
 impl EventEmitter<ConversationEvent> for Conversation {}
@@ -122,7 +124,44 @@ impl Conversation {
             search: None,
             staged: None,
             uploads: Vec::new(),
+            starred: Default::default(),
         }
+    }
+
+    /// The starred messages the archive knows of, all at once.
+    pub fn set_stars(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let ids: std::collections::HashSet<String> = ids.into_iter().collect();
+        if ids == self.starred {
+            return;
+        }
+        let changed: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| ids.contains(&m.id) != self.starred.contains(&m.id))
+            .map(|(index, _)| index)
+            .collect();
+        self.starred = ids;
+        for index in changed {
+            cx.emit(ConversationEvent::Updated { index });
+        }
+        cx.notify();
+    }
+
+    /// One message gained or lost its star. True when that changed anything.
+    pub fn set_star(&mut self, id: &str, starred: bool, cx: &mut Context<Self>) -> bool {
+        let changed = if starred {
+            self.starred.insert(id.to_owned())
+        } else {
+            self.starred.remove(id)
+        };
+        if changed {
+            if let Some(index) = self.position(id) {
+                cx.emit(ConversationEvent::Updated { index });
+            }
+            cx.notify();
+        }
+        changed
     }
 
     /// Files the reader picked: they wait for a caption. More of the same

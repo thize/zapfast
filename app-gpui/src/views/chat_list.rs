@@ -9,8 +9,8 @@ use crate::views::msgview::preview;
 use crate::views::timefmt;
 use gpui::{
     AnyElement, AppContext as _, Context, CursorStyle, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, prelude::FluentBuilder, px, uniform_list,
+    MouseButton, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use zapfast::model::{Chat, ChatId, Delivery};
@@ -26,6 +26,8 @@ pub enum ChatListViewEvent {
     OpenSettings,
     /// The plus button was pressed: show the new-chat page.
     NewChat,
+    /// The menu's "Mensagens favoritas": show the page that lists them.
+    OpenStarred,
 }
 
 impl gpui::EventEmitter<ChatListViewEvent> for ChatListView {}
@@ -38,10 +40,27 @@ pub struct ChatListView {
     /// The chats the list shows, in order: the state's `visible()` with the
     /// search applied, recomputed when the state changes.
     visible: Vec<ChatId>,
+    /// Whether the header's menu (starred messages, settings) is open.
+    menu: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ChatListView {
+    pub fn menu_open(&self) -> bool {
+        self.menu
+    }
+
+    pub fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = !self.menu;
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.menu) {
+            cx.notify();
+        }
+    }
+
     pub fn new(
         store: Entity<Store>,
         avatars: Entity<Avatars>,
@@ -71,6 +90,7 @@ impl ChatListView {
             avatars,
             search,
             visible: Vec::new(),
+            menu: false,
             _subscriptions: vec![on_chats, on_avatars, on_search],
         };
         this.refresh(cx);
@@ -289,6 +309,7 @@ impl Render for ChatListView {
         let current = self.chats.read(cx).filter;
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(p.panel)
@@ -320,13 +341,75 @@ impl Render for ChatListView {
                                     })),
                             )
                             .child(
-                                header_button("menu", "Configurações", "icons/ellipsis.svg", p)
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(ChatListViewEvent::OpenSettings)
+                                header_button("menu", "Mais opções", "icons/ellipsis.svg", p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu = !this.menu;
+                                        cx.notify();
                                     })),
                             ),
                     ),
             )
+            .children(self.menu.then(|| {
+                let item = |id: &'static str, label: &'static str, path: &'static str| {
+                    div()
+                        .id(id)
+                        .role(Role::MenuItem)
+                        .aria_label(label)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .h(px(40.))
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(px(14.5))
+                        .text_color(p.text)
+                        .hover(|s| s.bg(p.surface_hover))
+                        .child(icon(path, 18., p.secondary))
+                        .child(label)
+                };
+                div()
+                    .id("list-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.close_menu(cx)),
+                    )
+                    .child(
+                        div()
+                            .id("list-menu")
+                            .role(Role::Menu)
+                            .aria_label("Mais opções")
+                            .absolute()
+                            .top(px(52.))
+                            .right(px(12.))
+                            .w(px(240.))
+                            .py(px(6.))
+                            .flex()
+                            .flex_col()
+                            .rounded(px(10.))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.outline)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                item("menu-starred", "Mensagens favoritas", "icons/star.svg")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_menu(cx);
+                                        cx.emit(ChatListViewEvent::OpenStarred);
+                                    })),
+                            )
+                            .child(
+                                item("menu-settings", "Configurações", "icons/bell.svg").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.close_menu(cx);
+                                        cx.emit(ChatListViewEvent::OpenSettings);
+                                    }),
+                                ),
+                            ),
+                    )
+            }))
             .child(
                 div().flex_none().px(px(12.)).pb(px(8.)).child(
                     div()
@@ -505,6 +588,36 @@ mod tests {
         assert_eq!(query(cx, "bruno"), vec![BRUNO.to_owned()]);
         assert!(query(cx, "zzzz-nada").is_empty());
         assert_eq!(query(cx, "").len(), 5);
+    }
+
+    #[gpui::test]
+    fn the_menu_button_opens_a_menu_with_the_starred_messages_and_the_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = list(cx);
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&fixture.list, move |_, event: &ChatListViewEvent, _| {
+                log.borrow_mut().push(*event)
+            })
+            .detach()
+        });
+        assert!(!fixture.list.read_with(cx, |list, _| list.menu_open()));
+        fixture.list.update(cx, |list, cx| list.toggle_menu(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(fixture.list.read_with(cx, |list, _| list.menu_open()));
+        // The menu's first item is the starred page: the title bar (60) and a
+        // click on the first of its rows, below the button, inside the card.
+        let width = cx.update(|window, _| window.viewport_size().width);
+        let at = gpui::point(width - px(12. + 120.), px(52. + 6. + 20.));
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), [ChatListViewEvent::OpenStarred]);
+        assert!(
+            !fixture.list.read_with(cx, |list, _| list.menu_open()),
+            "choosing closes the menu"
+        );
     }
 
     #[gpui::test]

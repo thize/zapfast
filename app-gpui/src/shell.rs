@@ -25,6 +25,7 @@ use crate::views::login::LoginView;
 use crate::views::new_chat::{NewChat, NewChatEvent};
 use crate::views::panel::{ChatPanel, PanelEvent};
 use crate::views::settings::{SettingsView, SettingsViewEvent};
+use crate::views::starred_page::{StarredEvent, StarredPage};
 use crate::views::toast::{self, LIFETIME, Toast, ToastKind};
 use crate::views::viewer::{Viewer, ViewerEvent, ViewerItem};
 
@@ -93,6 +94,9 @@ pub struct Shell {
     /// The new-chat page, over the chat list while it is open.
     new_chat: Option<Entity<NewChat>>,
     _new_chat_events: Option<Subscription>,
+    /// The starred messages' page, over the chat list while it is open.
+    starred_page: Option<Entity<StarredPage>>,
+    _starred_events: Option<Subscription>,
     /// The appearance the window is forced to (`Some(dark)`), `None` to
     /// follow the system: the command line's, else the settings' theme.
     forced: Rc<Cell<Option<bool>>>,
@@ -150,6 +154,7 @@ impl Shell {
             |this, _, event: &ChatListViewEvent, window, cx| match event {
                 ChatListViewEvent::OpenSettings => this.open_settings(window, cx),
                 ChatListViewEvent::NewChat => this.open_new_chat(window, cx),
+                ChatListViewEvent::OpenStarred => this.open_starred(window, cx),
             },
         );
         // GPUI redraws every view when the window gains or loses focus; the
@@ -220,6 +225,8 @@ impl Shell {
             _settings_events: None,
             new_chat: None,
             _new_chat_events: None,
+            starred_page: None,
+            _starred_events: None,
             forced: forced.clone(),
             cli_forced: forced_dark.is_some(),
             _panel_events: None,
@@ -316,6 +323,76 @@ impl Shell {
 
     pub fn new_chat(&self) -> Option<&Entity<NewChat>> {
         self.new_chat.as_ref()
+    }
+
+    /// Opens the page of starred messages over the chat list.
+    pub fn open_starred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.starred_page.is_some() {
+            return;
+        }
+        let store = self.store.clone();
+        let page = cx.new(|cx| StarredPage::new(store, cx));
+        self._starred_events = Some(cx.subscribe_in(
+            &page,
+            window,
+            |this, _, event: &StarredEvent, window, cx| match event {
+                StarredEvent::Close => this.close_starred(window, cx),
+                StarredEvent::Open { chat, message } => {
+                    this.close_starred(window, cx);
+                    this.open_message(chat, message, window, cx);
+                }
+            },
+        ));
+        self.starred_page = Some(page);
+        cx.notify();
+    }
+
+    /// Closes the starred page: the open chat, or the shell, has the keys.
+    pub fn close_starred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.starred_page.take().is_none() {
+            return;
+        }
+        self._starred_events = None;
+        match &self.panel {
+            Some(panel) => {
+                let handle = panel.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            None => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn starred_page(&self) -> Option<&Entity<StarredPage>> {
+        self.starred_page.as_ref()
+    }
+
+    /// Opens `chat` and shows `message` in it, paging history in when it is
+    /// not loaded.
+    pub fn open_message(
+        &mut self,
+        chat: &str,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = chat.to_owned();
+        self.store
+            .update(cx, |store, cx| store.open_chat(Some(chat.clone()), cx));
+        // The pane for the chat is made when the list says it opened it, which
+        // happens once this update is over: the jump waits for it.
+        let message = message.to_owned();
+        cx.defer_in(window, move |this, _, cx| {
+            if let Some(panel) = &this.panel
+                && panel.read(cx).chat() == &chat
+            {
+                panel.update(cx, |panel, cx| {
+                    panel
+                        .conversation()
+                        .update(cx, |view, cx| view.jump_to_id(&message, cx))
+                });
+            }
+        });
     }
 
     /// Opens the settings page over the window.
@@ -493,7 +570,8 @@ impl Render for Shell {
                     .border_r_1()
                     .border_color(p.outline)
                     .child(self.list.clone())
-                    .children(self.new_chat.clone()),
+                    .children(self.new_chat.clone())
+                    .children(self.starred_page.clone()),
             )
             .child(div().flex_1().min_w_0().h_full().child(right))
             .children(self.viewer.clone())
@@ -630,6 +708,65 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(shell.read_with(cx, |shell, _| shell.new_chat().is_none()));
+    }
+
+    #[gpui::test]
+    fn the_starred_page_lists_what_was_starred_and_opens_it_in_its_chat(cx: &mut TestAppContext) {
+        use crate::demo::BRUNO;
+        let demo = launch(cx, true);
+        let store = demo.store.clone();
+        let (shell, cx) = cx.add_window_view({
+            let store = store.clone();
+            move |window, cx| Shell::new(store, Stats::new(), Some(true), window, cx)
+        });
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        // A message of Ana's chat is starred (the phone confirms the mark),
+        // and the reader is looking at Bruno's chat.
+        store.update(cx, |store, cx| {
+            store.open_chat(Some(ANA.to_owned()), cx);
+            store.set_star(ANA, "0-040", true, cx);
+        });
+        settle(cx);
+        assert!(store.update(cx, |store, cx| {
+            store
+                .conversation(ANA, cx)
+                .read(cx)
+                .starred
+                .contains("0-040")
+        }));
+        store.update(cx, |store, cx| store.open_chat(Some(BRUNO.to_owned()), cx));
+        settle(cx);
+
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_starred(window, cx)));
+        settle(cx);
+        let page = shell
+            .read_with(cx, |shell, _| shell.starred_page().cloned())
+            .expect("the page opened");
+        assert_eq!(page.read_with(cx, |page, cx| page.count(cx)), 1);
+
+        // A click opens the chat the message is in, and the page goes.
+        page.update(cx, |page, cx| page.choose(0, cx));
+        settle(cx);
+        assert!(shell.read_with(cx, |shell, _| shell.starred_page().is_none()));
+        store.read_with(cx, |store, cx| {
+            assert_eq!(store.chats.read(cx).open.as_deref(), Some(ANA));
+        });
+        let panel_chat = shell.read_with(cx, |shell, cx| {
+            shell.panel().map(|panel| panel.read(cx).chat().clone())
+        });
+        assert_eq!(panel_chat.as_deref(), Some(ANA));
+
+        // Taking the star back empties the page.
+        store.update(cx, |store, cx| store.set_star(ANA, "0-040", false, cx));
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_starred(window, cx)));
+        settle(cx);
+        let page = shell
+            .read_with(cx, |shell, _| shell.starred_page().cloned())
+            .expect("the page opened again");
+        assert_eq!(page.read_with(cx, |page, cx| page.count(cx)), 0);
     }
 
     #[gpui::test]

@@ -22,6 +22,7 @@ pub mod search;
 pub mod selectable;
 pub mod selection;
 pub mod settings;
+pub mod starred_page;
 pub mod timefmt;
 pub mod toast;
 pub mod viewer;

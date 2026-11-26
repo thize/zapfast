@@ -8,6 +8,7 @@ pub mod qr;
 pub mod recording;
 pub mod session;
 pub mod settings;
+pub mod starred;
 pub mod store;
 pub mod voice;
 
@@ -18,5 +19,6 @@ pub use qr::QrModules;
 pub use recording::{Recording, RecordingEvent, Take};
 pub use session::{Me, PairingMethod, Session, SessionEvent};
 pub use settings::{AppSettings, SettingsEvent};
+pub use starred::StarredMessages;
 pub use store::{CommandSink, RecordingSink, Store, StoreEvent};
 pub use voice::{Voice, VoiceEvent};
