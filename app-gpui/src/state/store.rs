@@ -15,11 +15,17 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, Subscription};
 use zapfast::backend::{Command, Event, Refusal, Unsent};
-use zapfast::model::{Chat, ChatId, Content, MediaState, Message, ReplyTarget, Upload, phone_of};
+use zapfast::calls::{CallPhase, CallUpdate, GroupCall};
+use zapfast::model::{
+    Chat, ChatId, ChatKind, Content, MediaState, Message, ReplyTarget, Upload, phone_of,
+};
 
+use super::calls::{CallPictures, Calls};
 use super::chats::ChatList;
 use super::contacts::Contacts;
 use super::conversation::Conversation;
@@ -67,6 +73,13 @@ pub enum StoreEvent {
         unsent: Unsent,
         reason: Refusal,
     },
+    /// A call to us started ringing: the notification's moment.
+    CallRinging {
+        chat: ChatId,
+        video: bool,
+        /// Who rang, on a group call.
+        caller: Option<String>,
+    },
     /// Something went wrong that the reader should see.
     Error(String),
     /// Something the reader should know.
@@ -84,6 +97,9 @@ pub struct Store {
     pub voice: Entity<Voice>,
     /// The voice message being recorded, if any.
     pub recording: Entity<Recording>,
+    /// The call, and the pictures of a video call.
+    pub calls: Entity<Calls>,
+    pub call_pictures: Entity<CallPictures>,
     /// The voice messages whose played receipt was sent in this run.
     played: HashSet<String>,
     conversations: HashMap<ChatId, Entity<Conversation>>,
@@ -121,6 +137,8 @@ impl Store {
             contacts: cx.new(|_| Contacts::default()),
             voice: cx.new(Voice::new),
             recording: cx.new(Recording::new),
+            calls: cx.new(|_| Calls::default()),
+            call_pictures: cx.new(|_| CallPictures::default()),
             played: HashSet::new(),
             conversations: HashMap::new(),
             sink,
@@ -325,10 +343,75 @@ impl Store {
                         .update(cx, |c, cx| c.finish_search(&query, messages, truncated, cx));
                 }
             }
+            Event::Call(update) => self.apply_call(*update, cx),
+            Event::PhoneOnlyCall(update) => {
+                // A group call this app cannot join rings on the phone only.
+                if update.phase == CallPhase::Incoming {
+                    let name = self
+                        .chats
+                        .read(cx)
+                        .chat(&update.chat)
+                        .map_or_else(|| "Alguém".to_owned(), |chat| chat.name.clone());
+                    cx.emit(StoreEvent::Info(format!(
+                        "{name} está ligando. O ZapFast ainda não entra em chamadas em grupo: atenda no celular."
+                    )));
+                }
+            }
+            Event::CallDevices(devices) => self
+                .calls
+                .update(cx, |calls, cx| calls.set_devices(*devices, cx)),
+            Event::CallLog(log) => self.calls.update(cx, |calls, cx| calls.set_log(log, cx)),
+            Event::CallVideo {
+                local,
+                remote,
+                from,
+            } => {
+                if self.calls.read(cx).live() {
+                    self.call_pictures
+                        .update(cx, |pictures, cx| pictures.set(local, remote, from, cx));
+                }
+            }
             Event::Error(message) => cx.emit(StoreEvent::Error(message)),
             Event::Info(message) => cx.emit(StoreEvent::Info(message)),
             _ => {}
         }
+    }
+
+    /// One snapshot of the call: the state takes it, the pictures follow what
+    /// the call still carries, and a call that rings is announced.
+    fn apply_call(&mut self, update: CallUpdate, cx: &mut Context<Self>) {
+        let (chat, video) = (update.chat.clone(), update.video);
+        let caller = update
+            .group
+            .as_ref()
+            .and_then(|group| group.caller.clone())
+            .map(|id| self.person_name(&id, cx));
+        let rings = self
+            .calls
+            .update(cx, |calls, cx| calls.apply_update(update, cx));
+        let call = self.calls.read(cx).call().cloned();
+        self.call_pictures
+            .update(cx, |pictures, cx| pictures.follow(call.as_ref(), cx));
+        if rings {
+            cx.emit(StoreEvent::CallRinging {
+                chat,
+                video,
+                caller,
+            });
+        }
+    }
+
+    /// The name the account has for `id`: its chat's, or a contact's, or its
+    /// number.
+    pub fn person_name(&self, id: &str, cx: &gpui::App) -> String {
+        self.chats
+            .read(cx)
+            .chat(id)
+            .map(|chat| chat.name.clone())
+            .or_else(|| self.contacts.read(cx).name_of(id))
+            .unwrap_or_else(|| {
+                phone_of(id).map_or_else(|| id.to_owned(), |phone| format!("+{phone}"))
+            })
     }
 
     /// A chat that changed: when it is the one the reader has open and is
@@ -719,6 +802,82 @@ impl Store {
             preview: None,
         });
         true
+    }
+
+    // ---- Calls ------------------------------------------------------------
+
+    /// Places a voice or video call to `chat` (in a group, starts the group's
+    /// call). The screen shows it as placing in this same frame; the worker's
+    /// snapshots move it on once the offer is out.
+    pub fn place_call(&mut self, chat: &str, video: bool, cx: &mut Context<Self>) {
+        if self.calls.read(cx).live() {
+            cx.emit(StoreEvent::Info(
+                "Desligue a chamada atual primeiro.".to_owned(),
+            ));
+            return;
+        }
+        let group = ChatKind::from_id(chat) == ChatKind::Group;
+        if group && !zapfast::calls::group_calls_enabled() {
+            cx.emit(StoreEvent::Info(
+                "O ZapFast ainda não faz chamadas em grupo: ligue pelo celular.".to_owned(),
+            ));
+            return;
+        }
+        let generation = zapfast::calls::next_generation();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sink.send(Command::StartCall {
+            chat: chat.to_owned(),
+            video,
+            generation,
+            cancel: Arc::clone(&cancel),
+        });
+        let mut placing = CallUpdate::placing(generation, chat.to_owned(), video);
+        if group {
+            placing.group = Some(GroupCall::default());
+        }
+        self.calls
+            .update(cx, |calls, cx| calls.begin(placing, cancel, cx));
+    }
+
+    /// Answers the ringing call.
+    pub fn answer_call(&mut self, cx: &mut Context<Self>) {
+        if self.calls.update(cx, |calls, cx| calls.answer(cx)) {
+            self.sink.send(Command::AnswerCall);
+        }
+    }
+
+    /// Declines the ringing call; its screen goes at once.
+    pub fn decline_call(&mut self, cx: &mut Context<Self>) {
+        self.sink.send(Command::DeclineCall);
+        self.end_call_here(cx);
+    }
+
+    /// Hangs up; the screen goes at once, the reader knows how it ended.
+    pub fn hang_up(&mut self, cx: &mut Context<Self>) {
+        self.sink.send(Command::HangupCall);
+        self.end_call_here(cx);
+    }
+
+    fn end_call_here(&mut self, cx: &mut Context<Self>) {
+        self.calls.update(cx, |calls, cx| calls.dismiss(cx));
+        self.call_pictures
+            .update(cx, |pictures, cx| pictures.follow(None, cx));
+    }
+
+    /// Mutes or unmutes the call's microphone.
+    pub fn set_call_muted(&mut self, muted: bool) {
+        self.sink.send(Command::SetCallMuted(muted));
+    }
+
+    /// Turns the call's camera on or off.
+    pub fn set_call_camera(&mut self, on: bool) {
+        self.sink.send(Command::SetCallCamera(on));
+    }
+
+    /// Asks for the account's call history, for the Calls page.
+    pub fn load_call_log(&mut self, cx: &mut Context<Self>) {
+        self.calls.update(cx, |calls, _| calls.asked_log());
+        self.sink.send(Command::LoadCallLog);
     }
 
     /// Reacts to a message with `emoji`; reacting again with the same emoji
@@ -1134,6 +1293,163 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_call_is_placed_by_an_intent_and_followed_by_the_workers_snapshots(
+        cx: &mut TestAppContext,
+    ) {
+        use zapfast::calls::{CallPhase, CallUpdate};
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+
+        // The button draws the call at once and sends its command.
+        store.update(cx, |store, cx| store.place_call(CHAT, true, cx));
+        let sent = sink.take();
+        let Some(Command::StartCall {
+            chat,
+            video: true,
+            generation,
+            ..
+        }) = sent.into_iter().next()
+        else {
+            panic!("a call to start");
+        };
+        assert_eq!(chat, CHAT);
+        store.read_with(cx, |store, cx| {
+            let calls = store.calls.read(cx);
+            assert_eq!(calls.call().unwrap().phase, CallPhase::Placing);
+            assert!(calls.live_in(CHAT));
+        });
+
+        // The worker's snapshots move it on; the pictures follow it.
+        let mut up = CallUpdate::placing(generation, CHAT.into(), true);
+        up.phase = CallPhase::Active;
+        up.remote_video = true;
+        apply(&store, Event::Call(Box::new(up)), cx);
+        let frame = || {
+            Arc::new(zapfast::pixels::PixelImage::filled(
+                [2, 2],
+                zapfast::pixels::Pixel::from_rgb(9, 9, 9),
+            ))
+        };
+        apply(
+            &store,
+            Event::CallVideo {
+                local: None,
+                remote: Some(frame()),
+                from: None,
+            },
+            cx,
+        );
+        store.read_with(cx, |store, cx| {
+            assert_eq!(
+                store.calls.read(cx).call().unwrap().phase,
+                CallPhase::Active
+            );
+            assert!(store.call_pictures.read(cx).remote().is_some());
+        });
+
+        // Mute and camera are commands; hanging up sends one and takes the
+        // call down here at once.
+        store.update(cx, |store, _| {
+            store.set_call_muted(true);
+            store.set_call_camera(false);
+        });
+        assert!(matches!(
+            sink.take().as_slice(),
+            [Command::SetCallMuted(true), Command::SetCallCamera(false)]
+        ));
+        store.update(cx, |store, cx| store.hang_up(cx));
+        assert!(matches!(sink.take().as_slice(), [Command::HangupCall]));
+        store.read_with(cx, |store, cx| {
+            assert!(store.calls.read(cx).call().is_none());
+            assert!(store.call_pictures.read(cx).remote().is_none());
+        });
+
+        // A frame with no call up is not kept.
+        apply(
+            &store,
+            Event::CallVideo {
+                local: None,
+                remote: Some(frame()),
+                from: None,
+            },
+            cx,
+        );
+        store.read_with(cx, |store, cx| {
+            assert!(store.call_pictures.read(cx).remote().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_ringing_call_is_announced_once_and_answered_once(cx: &mut TestAppContext) {
+        use zapfast::calls::{CallPhase, CallUpdate};
+        use zapfast::model::CallDirection;
+        let (store, sink) = setup(cx);
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let log = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                if let StoreEvent::CallRinging { chat, video, .. } = event {
+                    log.borrow_mut().push(format!("{chat} {video}"));
+                }
+            })
+            .detach()
+        });
+        let mut ring = CallUpdate::placing(41, CHAT.into(), false);
+        ring.direction = CallDirection::Incoming;
+        ring.phase = CallPhase::Incoming;
+        apply(&store, Event::Call(Box::new(ring.clone())), cx);
+        apply(&store, Event::Call(Box::new(ring)), cx);
+        assert_eq!(*seen.borrow(), [format!("{CHAT} false")]);
+
+        store.update(cx, |store, cx| {
+            store.answer_call(cx);
+            store.answer_call(cx);
+        });
+        assert!(matches!(sink.take().as_slice(), [Command::AnswerCall]));
+        store.update(cx, |store, cx| store.decline_call(cx));
+        assert!(matches!(sink.take().as_slice(), [Command::DeclineCall]));
+        store.read_with(cx, |store, cx| {
+            assert!(store.calls.read(cx).call().is_none())
+        });
+    }
+
+    #[gpui::test]
+    fn the_call_history_the_devices_and_a_call_for_the_phone_only(cx: &mut TestAppContext) {
+        use zapfast::calls::{CallPhase, CallUpdate};
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        store.update(cx, |store, cx| store.load_call_log(cx));
+        assert!(matches!(sink.take().as_slice(), [Command::LoadCallLog]));
+        apply(&store, Event::CallLog(vec![message("c1", 10)]), cx);
+        apply(&store, Event::CallDevices(Box::default()), cx);
+        store.read_with(cx, |store, cx| {
+            let calls = store.calls.read(cx);
+            assert_eq!(calls.log().len(), 1);
+            assert!(calls.log_loaded());
+        });
+
+        // A group call that rings on the phone only is a notice, never a call.
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let log = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                if let StoreEvent::Info(text) = event {
+                    log.borrow_mut().push(text.clone());
+                }
+            })
+            .detach()
+        });
+        let mut ring = CallUpdate::placing(5, CHAT.into(), false);
+        ring.phase = CallPhase::Incoming;
+        apply(&store, Event::PhoneOnlyCall(Box::new(ring)), cx);
+        assert_eq!(seen.borrow().len(), 1);
+        assert!(seen.borrow()[0].contains("Ana"));
+        store.read_with(cx, |store, cx| {
+            assert!(store.calls.read(cx).call().is_none())
+        });
+    }
+
+    #[gpui::test]
     fn removed_and_cleared_chats(cx: &mut TestAppContext) {
         let (store, _) = setup(cx);
         apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
@@ -1188,6 +1504,7 @@ mod tests {
                         format!("incoming {chat} {}", message.id)
                     }
                     StoreEvent::SendRefused { reason, .. } => format!("refused {reason:?}"),
+                    StoreEvent::CallRinging { chat, video, .. } => format!("ring {chat} {video}"),
                     StoreEvent::Error(text) => format!("error {text}"),
                     StoreEvent::Info(text) => format!("info {text}"),
                 })
