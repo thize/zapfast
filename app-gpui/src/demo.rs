@@ -546,6 +546,73 @@ impl Responder {
     }
 
     fn send_text(&self, chat: &str, body: &str, quoting: Option<zapfast::model::ReplyTarget>) {
+        self.send_content(chat, text(body), quoting);
+    }
+
+    /// What `Command::SendFiles` does: each file goes out as a message of its
+    /// own, the caption on the first, and the strip reports it 50% then over.
+    fn send_files(
+        &self,
+        chat: &str,
+        paths: Vec<std::path::PathBuf>,
+        documents: bool,
+        mut caption: Option<String>,
+        mut quoting: Option<zapfast::model::ReplyTarget>,
+    ) {
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let id = u64::from(self.world.borrow().sent) + 1;
+            self.injector.send(Event::UploadProgress {
+                id,
+                gate: zapfast::model::UploadGate::default(),
+                chat: chat.to_owned(),
+                name: name.clone(),
+                percent: 50,
+                seconds_left: Some(1),
+            });
+            let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+            let extension = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let picture = !documents && matches!(extension.as_str(), "jpg" | "jpeg" | "png");
+            let mut file = media(
+                if picture {
+                    "image/jpeg"
+                } else {
+                    "application/octet-stream"
+                },
+                size,
+            );
+            file.path = Some(path);
+            let caption = caption.take();
+            let content = if picture {
+                Content::Image {
+                    caption,
+                    media: file,
+                    motion: None,
+                }
+            } else {
+                Content::Document {
+                    media: file,
+                    file_name: name,
+                    caption,
+                    pages: None,
+                }
+            };
+            self.send_content(chat, content, quoting.take());
+            self.injector.send(Event::UploadEnded { id });
+        }
+    }
+
+    fn send_content(
+        &self,
+        chat: &str,
+        content: Content,
+        quoting: Option<zapfast::model::ReplyTarget>,
+    ) {
         let (message, delivered, updated) = {
             let mut world = self.world.borrow_mut();
             world.sent += 1;
@@ -574,7 +641,7 @@ impl Responder {
                 from_me: true,
                 timestamp,
                 history_order: None,
-                content: text(body),
+                content,
                 status: Delivery::Pending,
                 delivered_at: None,
                 read_at: None,
@@ -658,6 +725,22 @@ impl CommandSink for Responder {
                 quoting,
                 ..
             } => self.send_text(&chat, &text, quoting),
+            Command::PickFiles { chat, documents } => {
+                // The dialog answers with one of the demo's pictures.
+                self.injector.send(Event::Picked {
+                    chat,
+                    paths: vec![demo_dir().join("photos/launch.jpg")],
+                    documents,
+                });
+            }
+            Command::SendFiles {
+                chat,
+                paths,
+                documents,
+                caption,
+                quoting,
+                ..
+            } => self.send_files(&chat, paths, documents, caption, quoting),
             Command::React {
                 chat,
                 message,

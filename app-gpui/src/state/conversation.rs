@@ -35,6 +35,32 @@ pub enum ConversationEvent {
     /// The search in this chat changed (asked, answered or closed): the rows
     /// do not move.
     Search,
+    /// Files were staged or taken back, or an upload moved: the rows do not
+    /// move, the pane's strips do.
+    Outgoing,
+}
+
+/// Files the reader picked, waiting for a caption and Enter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Staged {
+    pub paths: Vec<PathBuf>,
+    /// Whether they go as documents, pictures included.
+    pub documents: bool,
+}
+
+impl Staged {
+    /// The file names, for the strip that lists them.
+    pub fn names(&self) -> Vec<String> {
+        self.paths
+            .iter()
+            .map(|path| {
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into(),
+                )
+            })
+            .collect()
+    }
 }
 
 /// A search inside one chat: what was asked and what the archive answered.
@@ -73,6 +99,10 @@ pub struct Conversation {
     pub progress: HashMap<String, u8>,
     /// The search the reader has open in this chat, if any.
     pub search: Option<ChatSearch>,
+    /// Files picked for this chat and not sent yet.
+    pub staged: Option<Staged>,
+    /// Files going out from this chat, with how far each is.
+    pub uploads: Vec<zapfast::model::Upload>,
 }
 
 impl EventEmitter<ConversationEvent> for Conversation {}
@@ -90,7 +120,61 @@ impl Conversation {
             revision: 0,
             progress: HashMap::new(),
             search: None,
+            staged: None,
+            uploads: Vec::new(),
         }
+    }
+
+    /// Files the reader picked: they wait for a caption. More of the same
+    /// kind join the ones waiting; the other kind replaces them.
+    pub fn stage(&mut self, paths: Vec<PathBuf>, documents: bool, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.staged.as_mut() {
+            Some(staged) if staged.documents == documents => {
+                for path in paths {
+                    if !staged.paths.contains(&path) {
+                        staged.paths.push(path);
+                    }
+                }
+            }
+            _ => self.staged = Some(Staged { paths, documents }),
+        }
+        cx.emit(ConversationEvent::Outgoing);
+        cx.notify();
+    }
+
+    /// Takes the waiting files back (sent, or discarded).
+    pub fn unstage(&mut self, cx: &mut Context<Self>) -> Option<Staged> {
+        let staged = self.staged.take();
+        if staged.is_some() {
+            cx.emit(ConversationEvent::Outgoing);
+            cx.notify();
+        }
+        staged
+    }
+
+    /// How far a file going out has got; the first report adds it.
+    pub fn set_upload(&mut self, upload: zapfast::model::Upload, cx: &mut Context<Self>) {
+        match self.uploads.iter_mut().find(|known| known.id == upload.id) {
+            Some(known) => *known = upload,
+            None => self.uploads.push(upload),
+        }
+        cx.emit(ConversationEvent::Outgoing);
+        cx.notify();
+    }
+
+    /// The upload `id` is over, sent or not. True when it was here.
+    pub fn end_upload(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let before = self.uploads.len();
+        self.uploads.retain(|upload| upload.id != id);
+        let ended = self.uploads.len() != before;
+        if ended {
+            cx.emit(ConversationEvent::Outgoing);
+            cx.notify();
+        }
+        ended
     }
 
     /// Starts a search for `query` (an empty one closes the search): the

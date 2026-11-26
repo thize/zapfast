@@ -1,14 +1,14 @@
 //! The right-hand pane for an open chat: header, messages, the reply bar and
 //! the composer.
 
-use super::composer::{Composer, Submit, ToggleEmoji};
+use super::composer::{Composer, Submit, ToggleAttach, ToggleEmoji};
 use super::conversation::{ConversationView, ConversationViewEvent, ReplyDraft};
 use super::emoji_picker::{EmojiEvent, EmojiPicker};
 use super::search::{SearchBar, SearchEvent};
 use super::timefmt;
 use super::viewer::ViewerItem;
 use crate::bench::Stats;
-use crate::state::{ChatList, Conversation, Store, StoreEvent};
+use crate::state::{ChatList, Conversation, ConversationEvent, Store, StoreEvent};
 use crate::ui::{avatar_picture as avatar, icon, name_color, palette};
 use crate::views::avatar::Avatars;
 use gpui::{
@@ -49,6 +49,8 @@ pub struct ChatPanel {
     menu: bool,
     /// The emoji panel above the composer, while the reader has it open.
     emoji: Option<Entity<EmojiPicker>>,
+    /// Whether the clip's menu (photo or document) is open.
+    attach_menu: bool,
     _emoji_events: Option<Subscription>,
     _search_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -78,6 +80,20 @@ impl ChatPanel {
             cx.subscribe_in(&composer, window, |this, _, _: &ToggleEmoji, window, cx| {
                 this.toggle_emoji(window, cx)
             });
+        let on_toggle_attach = cx.subscribe(&composer, |this, _, _: &ToggleAttach, cx| {
+            this.attach_menu = !this.attach_menu;
+            cx.notify();
+        });
+        // Staged files let an empty box be sent, and their strip is drawn from
+        // the state.
+        let on_outgoing = cx.subscribe(&state, |this, state, event: &ConversationEvent, cx| {
+            if *event == ConversationEvent::Outgoing {
+                let staged = state.read(cx).staged.is_some();
+                this.composer
+                    .update(cx, |composer, cx| composer.set_allow_empty(staged, cx));
+                cx.notify();
+            }
+        });
         // Choosing to reply puts the caret in the box; the bar itself is drawn
         // from the draft.
         let on_reply = cx.subscribe_in(
@@ -127,11 +143,14 @@ impl ChatPanel {
             search: None,
             menu: false,
             emoji: None,
+            attach_menu: false,
             _emoji_events: None,
             _search_events: None,
             _subscriptions: vec![
                 on_submit,
                 on_toggle_emoji,
+                on_toggle_attach,
+                on_outgoing,
                 on_reply,
                 on_refused,
                 on_chats,
@@ -284,12 +303,48 @@ impl ChatPanel {
             .as_ref()
             .map(|draft| ReplyTarget::from(draft.message.as_str()));
         let chat = self.chat.clone();
-        let sent = self
-            .store
-            .update(cx, |store, cx| store.send_text(&chat, &text, quoting, cx));
+        // Files waiting for a caption go with this text (which may be empty).
+        let staged = self.state.read(cx).staged.is_some();
+        let sent = self.store.update(cx, |store, cx| {
+            if staged {
+                store.send_staged(&chat, &text, quoting, cx)
+            } else {
+                store.send_text(&chat, &text, quoting, cx)
+            }
+        });
         if sent && self.reply.take().is_some() {
             cx.notify();
         }
+    }
+
+    // ----- attachments -----------------------------------------------------------
+
+    pub fn attach_menu_open(&self) -> bool {
+        self.attach_menu
+    }
+
+    /// Asks for the file dialog (`documents`: to go as documents, pictures
+    /// included) and closes the clip's menu. The files come back staged.
+    pub fn pick_files(&mut self, documents: bool, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.pick_files(&chat, documents, cx));
+        self.attach_menu = false;
+        cx.notify();
+    }
+
+    /// Takes the waiting files back without sending them.
+    pub fn discard_staged(&mut self, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.discard_staged(&chat, cx));
+    }
+
+    /// Stops the upload `id`.
+    pub fn cancel_upload(&mut self, id: u64, cx: &mut Context<Self>) {
+        let chat = self.chat.clone();
+        self.store
+            .update(cx, |store, cx| store.cancel_upload(&chat, id, cx));
     }
 
     pub fn cancel_reply(&mut self, cx: &mut Context<Self>) {
@@ -339,6 +394,10 @@ impl Render for ChatPanel {
                     .update(cx, |avatars, cx| avatars.get(&path, cx))
             });
         let reply = self.reply.clone();
+        let (staged, uploads) = {
+            let state = self.state.read(cx);
+            (state.staged.clone(), state.uploads.clone())
+        };
         let header_button = |id: &'static str, label: &'static str, path: &'static str| {
             div()
                 .id(id)
@@ -482,8 +541,102 @@ impl Render for ChatPanel {
                             .child(icon("icons/x.svg", 20., p.secondary)),
                     )
             }))
+            .children(uploads.into_iter().map(|upload| {
+                let id = upload.id;
+                let name = if upload.name.is_empty() {
+                    "imagem".to_owned()
+                } else {
+                    upload.name.clone()
+                };
+                strip(
+                    ("upload", id as usize),
+                    "icons/paperclip.svg",
+                    format!("Enviando {name}… {}%", upload.percent),
+                    None,
+                    "Cancelar o envio",
+                    p,
+                    cx.listener(move |this, _, _, cx| this.cancel_upload(id, cx)),
+                )
+            }))
+            .children(staged.map(|staged| {
+                let names = staged.names();
+                let title = match names.len() {
+                    0 => String::new(),
+                    1 | 2 => names.join(", "),
+                    n => format!("{} e mais {} arquivos", names[0], n - 1),
+                };
+                strip(
+                    ("staged", 0),
+                    "icons/paperclip.svg",
+                    title,
+                    Some("Digite uma legenda e pressione Enter para enviar"),
+                    "Descartar os arquivos",
+                    p,
+                    cx.listener(|this, _, _, cx| this.discard_staged(cx)),
+                )
+            }))
             .children(self.emoji.clone())
             .child(self.composer.clone())
+            .children(self.attach_menu.then(|| {
+                let item = |id: &'static str, label: &'static str, path: &'static str| {
+                    div()
+                        .id(id)
+                        .role(Role::MenuItem)
+                        .aria_label(label)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .h(px(40.))
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(px(14.5))
+                        .text_color(p.text)
+                        .hover(|s| s.bg(p.surface_hover))
+                        .child(icon(path, 18., p.secondary))
+                        .child(label)
+                };
+                div()
+                    .id("attach-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.attach_menu = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("attach-menu")
+                            .role(Role::Menu)
+                            .aria_label("Anexar")
+                            .absolute()
+                            .bottom(px(66.))
+                            .left(px(14.))
+                            .w(px(220.))
+                            .py(px(6.))
+                            .flex()
+                            .flex_col()
+                            .rounded(px(10.))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.outline)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                item("attach-photo", "Fotos e vídeos", "icons/image.svg").on_click(
+                                    cx.listener(|this, _, _, cx| this.pick_files(false, cx)),
+                                ),
+                            )
+                            .child(
+                                item("attach-document", "Documento", "icons/file-text.svg")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.pick_files(true, cx)),
+                                    ),
+                            ),
+                    )
+            }))
             .children(self.menu.then(|| {
                 let muted = chat.as_ref().is_some_and(|chat| chat.muted(timefmt::now()));
                 let can_mark = chat.as_ref().is_some_and(|chat| !chat.looks_unread());
@@ -582,4 +735,74 @@ impl Render for ChatPanel {
                     .child(card)
             }))
     }
+}
+
+/// A line above the composer: an icon, what it is about, an optional hint, and
+/// a button that dismisses it (the staged files, an upload).
+fn strip(
+    id: (&'static str, usize),
+    icon_path: &'static str,
+    title: String,
+    hint: Option<&'static str>,
+    close_label: &'static str,
+    p: crate::palette::Palette,
+    on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Group)
+        .aria_label(title.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(14.))
+        .pt(px(8.))
+        .bg(p.panel)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(p.surface)
+                .child(icon(icon_path, 18., p.secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .text_size(px(13.5))
+                        .child(div().truncate().text_color(p.text).child(title))
+                        .children(hint.map(|hint| {
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(p.secondary)
+                                .child(hint)
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .id((id.0, id.1 + 1_000_000))
+                .role(Role::Button)
+                .aria_label(close_label)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(32.))
+                .rounded_full()
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(p.surface_hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(on_close)
+                .child(icon("icons/x.svg", 20., p.secondary)),
+        )
 }

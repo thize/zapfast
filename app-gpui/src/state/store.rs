@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, Subscription};
 use zapfast::backend::{Command, Event, Refusal, Unsent};
-use zapfast::model::{Chat, ChatId, MediaState, Message, ReplyTarget, phone_of};
+use zapfast::model::{Chat, ChatId, MediaState, Message, ReplyTarget, Upload, phone_of};
 
 use super::chats::ChatList;
 use super::contacts::Contacts;
@@ -264,6 +264,40 @@ impl Store {
                     conversation.update(cx, |c, cx| c.set_progress(&message, percent, cx));
                 }
             }
+            Event::Picked {
+                chat,
+                paths,
+                documents,
+            } => {
+                let conversation = self.conversation(&chat, cx);
+                conversation.update(cx, |c, cx| c.stage(paths, documents, cx));
+            }
+            Event::UploadProgress {
+                id,
+                gate,
+                chat,
+                name,
+                percent,
+                seconds_left,
+            } => {
+                let conversation = self.conversation(&chat, cx);
+                let upload = Upload {
+                    id,
+                    gate,
+                    chat,
+                    name,
+                    percent,
+                    seconds_left,
+                };
+                conversation.update(cx, |c, cx| c.set_upload(upload, cx));
+            }
+            Event::UploadEnded { id } => {
+                for conversation in self.conversations.values() {
+                    if conversation.update(cx, |c, cx| c.end_upload(id, cx)) {
+                        break;
+                    }
+                }
+            }
             Event::Contacts(contacts) => self
                 .contacts
                 .update(cx, |known, cx| known.upsert(contacts, cx)),
@@ -463,6 +497,68 @@ impl Store {
             self.chats
                 .update(cx, |list, cx| list.mark_read_locally(chat, cx));
             self.send_mark_read(chat);
+        }
+    }
+
+    /// Asks for the desktop's file dialog; the files chosen come back staged
+    /// in the chat's conversation, to wait for a caption.
+    pub fn pick_files(&mut self, chat: &str, documents: bool, cx: &mut Context<Self>) {
+        if !self.chats.read(cx).chat(chat).is_none_or(|c| c.can_send()) {
+            return;
+        }
+        self.sink.send(Command::PickFiles {
+            chat: chat.to_owned(),
+            documents,
+        });
+    }
+
+    /// Sends the staged files with `caption` on the first (a reply when
+    /// `quoting`). False when nothing was staged or the chat takes no sends.
+    pub fn send_staged(
+        &mut self,
+        chat: &str,
+        caption: &str,
+        quoting: Option<ReplyTarget>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.chats.read(cx).chat(chat).is_none_or(|c| c.can_send()) {
+            return false;
+        }
+        let Some(conversation) = self.conversations.get(chat).cloned() else {
+            return false;
+        };
+        let Some(staged) = conversation.update(cx, |c, cx| c.unstage(cx)) else {
+            return false;
+        };
+        let caption = caption.trim();
+        self.sink.send(Command::SendFiles {
+            chat: chat.to_owned(),
+            paths: staged.paths,
+            documents: staged.documents,
+            view_once: false,
+            caption: (!caption.is_empty()).then(|| caption.to_owned()),
+            mentions: Vec::new(),
+            quoting,
+        });
+        true
+    }
+
+    /// Takes the staged files back without sending them.
+    pub fn discard_staged(&mut self, chat: &str, cx: &mut Context<Self>) {
+        if let Some(conversation) = self.conversations.get(chat).cloned() {
+            conversation.update(cx, |c, cx| c.unstage(cx));
+        }
+    }
+
+    /// Stops an upload that has not been committed yet; its strip goes when
+    /// the worker reports it over.
+    pub fn cancel_upload(&mut self, chat: &str, id: u64, cx: &mut Context<Self>) {
+        if let Some(conversation) = self.conversations.get(chat) {
+            conversation.read_with(cx, |c, _| {
+                if let Some(upload) = c.uploads.iter().find(|upload| upload.id == id) {
+                    upload.gate.cancel();
+                }
+            });
         }
     }
 
@@ -1042,6 +1138,89 @@ mod tests {
                 "refused Offline".to_owned(),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn picked_files_are_staged_then_sent_once_with_the_caption(cx: &mut TestAppContext) {
+        use std::path::PathBuf;
+        let (store, sink) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        store.update(cx, |store, cx| store.pick_files(CHAT, true, cx));
+        assert!(matches!(
+            &sink.take()[..],
+            [Command::PickFiles { chat, documents: true }] if chat == CHAT
+        ));
+        let staged = |store: &Entity<Store>, cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| {
+                store.conversation(CHAT, cx).read(cx).staged.clone()
+            })
+        };
+        let picked = |paths: &[&str], documents| Event::Picked {
+            chat: CHAT.into(),
+            paths: paths.iter().map(PathBuf::from).collect(),
+            documents,
+        };
+        apply(&store, picked(&["a.pdf"], true), cx);
+        apply(&store, picked(&["b.pdf", "a.pdf"], true), cx);
+        assert_eq!(staged(&store, cx).unwrap().names(), ["a.pdf", "b.pdf"]);
+        // The other kind replaces what waits.
+        apply(&store, picked(&["c.jpg"], false), cx);
+        assert_eq!(staged(&store, cx).unwrap().names(), ["c.jpg"]);
+
+        let sent = store.update(cx, |store, cx| {
+            [
+                store.send_staged(CHAT, "  olha  ", Some("m1".into()), cx),
+                store.send_staged(CHAT, "again", None, cx),
+            ]
+        });
+        assert_eq!(sent, [true, false], "the files go once");
+        assert!(staged(&store, cx).is_none());
+        assert!(matches!(
+            &sink.take()[..],
+            [Command::SendFiles { chat, paths, documents: false, view_once: false, caption, quoting: Some(q), .. }]
+                if chat == CHAT && paths == &[PathBuf::from("c.jpg")]
+                    && caption.as_deref() == Some("olha") && q.id == "m1"
+        ));
+        // An empty caption is no caption.
+        apply(&store, picked(&["d.jpg"], false), cx);
+        store.update(cx, |store, cx| store.send_staged(CHAT, " ", None, cx));
+        assert!(matches!(
+            &sink.take()[..],
+            [Command::SendFiles { caption: None, .. }]
+        ));
+    }
+
+    #[gpui::test]
+    fn uploads_show_while_they_go_out_and_can_be_cancelled(cx: &mut TestAppContext) {
+        let (store, _) = setup(cx);
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        let gate = zapfast::model::UploadGate::default();
+        let progress = |percent| Event::UploadProgress {
+            id: 7,
+            gate: gate.clone(),
+            chat: CHAT.into(),
+            name: "a.pdf".into(),
+            percent,
+            seconds_left: None,
+        };
+        let percent = |store: &Entity<Store>, cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| {
+                store
+                    .conversation(CHAT, cx)
+                    .read(cx)
+                    .uploads
+                    .iter()
+                    .map(|u| u.percent)
+                    .collect::<Vec<_>>()
+            })
+        };
+        apply(&store, progress(0), cx);
+        apply(&store, progress(40), cx);
+        assert_eq!(percent(&store, cx), [40], "one strip, updated in place");
+        store.update(cx, |store, cx| store.cancel_upload(CHAT, 7, cx));
+        assert!(gate.is_cancelled());
+        apply(&store, Event::UploadEnded { id: 7 }, cx);
+        assert!(percent(&store, cx).is_empty());
     }
 
     #[gpui::test]

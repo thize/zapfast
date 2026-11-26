@@ -251,7 +251,9 @@ impl ConversationView {
         let conversation = self.conversation.clone();
         let total = conversation.read(cx).messages.len();
         match *event {
-            ConversationEvent::Search | ConversationEvent::Progress => {}
+            ConversationEvent::Search
+            | ConversationEvent::Outgoing
+            | ConversationEvent::Progress => {}
             ConversationEvent::Loading => self.finish_pending_jump(cx),
             ConversationEvent::Reset | ConversationEvent::Removed { .. } => self.rebuild(cx),
             ConversationEvent::Updated { index } => {
@@ -1719,6 +1721,80 @@ mod tests {
         // What was typed since stays.
         refuse(ANA, "outra", cx);
         assert_eq!(value(cx), "não saiu");
+    }
+
+    #[gpui::test]
+    fn picked_files_wait_for_a_caption_and_go_out_with_enter(cx: &mut TestAppContext) {
+        use crate::views::composer::ToggleAttach;
+        use zapfast::model::Content;
+        let (open, cx) = open(cx, ANA);
+        let panel = &open.panel;
+        let composer_view = panel.read_with(cx, |panel, _| panel.composer().clone());
+        let state = composer_view.read_with(cx, |composer, _| composer.state().clone());
+        let staged = |cx: &mut VisualTestContext| {
+            open.demo.store.update(cx, |store, cx| {
+                store.conversation(ANA, cx).read(cx).staged.clone()
+            })
+        };
+        let before = open.view.read_with(cx, |view, _| view.message_count());
+
+        // The clip opens its menu; "Fotos e vídeos" asks for the dialog and the
+        // file comes back staged, where the strip lists it.
+        composer_view.update(cx, |_, cx| cx.emit(ToggleAttach));
+        assert!(panel.read_with(cx, |p, _| p.attach_menu_open()));
+        settle(cx);
+        panel.update(cx, |panel, cx| panel.pick_files(false, cx));
+        settle(cx);
+        assert!(!panel.read_with(cx, |p, _| p.attach_menu_open()));
+        let waiting = staged(cx).expect("the file is staged");
+        assert!(!waiting.documents);
+        assert_eq!(waiting.names(), ["launch.jpg"]);
+
+        // Enter sends them with what is typed as the caption.
+        cx.update(|window, cx| state.update(cx, |state, cx| state.focus(window, cx)));
+        cx.simulate_input("decolagem");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(staged(cx).is_none());
+        open.view.read_with(cx, |view, _| {
+            assert_eq!(view.message_count(), before + 1);
+            let sent = view.message(before);
+            assert!(sent.outgoing());
+            match &sent.message.content {
+                Content::Image { caption, media, .. } => {
+                    assert_eq!(caption.as_deref(), Some("decolagem"));
+                    assert!(media.path.is_some());
+                }
+                other => panic!("an image was expected, got {other:?}"),
+            }
+        });
+        assert!(open.demo.store.update(cx, |store, cx| {
+            store.conversation(ANA, cx).read(cx).uploads.is_empty()
+        }));
+
+        // As documents, with an empty caption: the empty box is sent too.
+        panel.update(cx, |panel, cx| panel.pick_files(true, cx));
+        settle(cx);
+        assert!(staged(cx).expect("staged again").documents);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        open.view.read_with(cx, |view, _| {
+            assert_eq!(view.message_count(), before + 2);
+            assert!(matches!(
+                view.message(before + 1).message.content,
+                Content::Document { .. }
+            ));
+        });
+
+        // Discarding takes them back, and an empty box sends nothing again.
+        panel.update(cx, |panel, cx| panel.pick_files(false, cx));
+        settle(cx);
+        panel.update(cx, |panel, cx| panel.discard_staged(cx));
+        assert!(staged(cx).is_none());
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        open.view
+            .read_with(cx, |view, _| assert_eq!(view.message_count(), before + 2));
     }
 
     #[gpui::test]

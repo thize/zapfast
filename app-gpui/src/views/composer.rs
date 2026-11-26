@@ -17,13 +17,20 @@ pub struct Submit(pub String);
 /// Emitted when the emoji button is pressed: the pane shows or hides the panel.
 pub struct ToggleEmoji;
 
+/// Emitted when the clip button is pressed: the pane shows or hides its menu.
+pub struct ToggleAttach;
+
 pub struct Composer {
     state: Entity<TextareaState>,
+    /// Whether an empty box may be sent: files wait for it, and their caption
+    /// can be empty.
+    allow_empty: bool,
     _subscription: Subscription,
 }
 
 impl EventEmitter<Submit> for Composer {}
 impl EventEmitter<ToggleEmoji> for Composer {}
+impl EventEmitter<ToggleAttach> for Composer {}
 
 impl Composer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -49,7 +56,16 @@ impl Composer {
         );
         Self {
             state,
+            allow_empty: false,
             _subscription: subscription,
+        }
+    }
+
+    /// Lets an empty box be sent (files wait for a caption), or not.
+    pub fn set_allow_empty(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if self.allow_empty != allow {
+            self.allow_empty = allow;
+            cx.notify();
         }
     }
 
@@ -90,7 +106,7 @@ impl Composer {
     ) {
         let text = state.read(cx).value().to_string();
         let text = text.trim_end().to_owned();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && !self.allow_empty {
             return;
         }
         state.update(cx, |state, cx| state.set_value("", window, cx));
@@ -102,7 +118,7 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let has_text = !self.state.read(cx).value().trim().is_empty();
+        let has_text = !self.state.read(cx).value().trim().is_empty() || self.allow_empty;
         let state = self.state.clone();
         let button = |id: &'static str, label: &'static str, path: &'static str| {
             div()
@@ -135,7 +151,11 @@ impl Render for Composer {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleEmoji))),
             )
-            .child(button("attach", "Anexar", "icons/paperclip.svg"))
+            .child(
+                button("attach", "Anexar", "icons/paperclip.svg")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleAttach))),
+            )
             .child(
                 // No accessibility wrapper: gpui-component's Textarea already
                 // publishes a multi-line text input node (label taken from the
