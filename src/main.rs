@@ -339,7 +339,16 @@ fn run() -> eframe::Result<()> {
         name: "ZapFast".into(),
         icon: Some("zapfast".into()),
     });
-    let settings = settings::Settings::load(&dirs.settings_file());
+    let mut settings = settings::Settings::load(&dirs.settings_file());
+    // Releases before ZapFast kept its own copies stored only the path of a
+    // chosen notification sound; copy those files while the originals are
+    // there, before the window's thread may no longer write.
+    if !demo
+        && zapfast::sounds::adopt(&mut settings, &dirs.state)
+        && let Err(error) = settings.save(&dirs.settings_file())
+    {
+        log::warn!("could not save the copied notification sounds: {error}");
+    }
     // The drawn title bar (Windows and Linux): GNOME's button layout and
     // icons, read once, and the choice every window is made with.
     fastframe_titlebar::init();
@@ -791,7 +800,9 @@ impl Shell {
         app.background_frame(ctx);
         app.window_logic(ctx);
         #[cfg(target_os = "windows")]
-        if std::mem::take(&mut app.raise_window) && !raise_window(frame) {
+        if needs_focus_fallback(std::mem::take(&mut app.raise_window), || {
+            raise_window(frame)
+        }) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -866,6 +877,14 @@ impl Shell {
             None => zapfast::demo::tour::respond(app),
         }
     }
+}
+
+/// Whether egui's own focus has to bring the window forward: the app asked
+/// for it and `raise`, the native raise, left it behind. Nothing is tried
+/// when the app did not ask.
+#[cfg(any(target_os = "windows", test))]
+fn needs_focus_fallback(requested: bool, raise: impl FnOnce() -> bool) -> bool {
+    requested && !raise()
 }
 
 /// Restores and raises the window through Win32. winit's own focus presses
@@ -1053,6 +1072,20 @@ mod target_cli_tests {
 #[cfg(all(test, feature = "demo"))]
 mod tests {
     use super::*;
+
+    /// A raise Windows refuses falls back to egui's focus; one it grants, or
+    /// none asked for, does not, and nothing is raised unasked.
+    #[test]
+    fn a_refused_raise_falls_back_to_egui_focus() {
+        assert!(needs_focus_fallback(true, || false));
+        assert!(!needs_focus_fallback(true, || true));
+        let mut tried = false;
+        assert!(!needs_focus_fallback(false, || {
+            tried = true;
+            false
+        }));
+        assert!(!tried, "no raise is tried when none was asked for");
+    }
 
     #[test]
     fn tour_cli_accepts_manual_and_delayed_starts() {
