@@ -4,6 +4,7 @@
 pub mod chats;
 pub mod contacts;
 pub mod conversation;
+pub mod new_group;
 pub mod qr;
 pub mod recording;
 pub mod session;
@@ -14,6 +15,7 @@ pub mod voice;
 pub use chats::{ChatFilter, ChatList, ChatListEvent};
 pub use contacts::{Contacts, Person};
 pub use conversation::{ChatSearch, Conversation, ConversationEvent};
+pub use new_group::{NewGroup, NewGroupEvent};
 pub use qr::QrModules;
 pub use recording::{Recording, RecordingEvent, Take};
 pub use session::{Me, PairingMethod, Session, SessionEvent};

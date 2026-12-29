@@ -23,6 +23,7 @@ use zapfast::model::{Chat, ChatId, Content, MediaState, Message, ReplyTarget, Up
 use super::chats::ChatList;
 use super::contacts::Contacts;
 use super::conversation::Conversation;
+use super::new_group::{NewGroup, failure_text};
 use super::recording::Recording;
 use super::session::{Me, Session};
 use super::settings::{AppSettings, SettingsEvent};
@@ -84,6 +85,8 @@ pub struct Store {
     pub voice: Entity<Voice>,
     /// The voice message being recorded, if any.
     pub recording: Entity<Recording>,
+    /// The group being put together, if any.
+    pub new_group: Entity<NewGroup>,
     /// The voice messages whose played receipt was sent in this run.
     played: HashSet<String>,
     conversations: HashMap<ChatId, Entity<Conversation>>,
@@ -121,6 +124,7 @@ impl Store {
             contacts: cx.new(|_| Contacts::default()),
             voice: cx.new(Voice::new),
             recording: cx.new(Recording::new),
+            new_group: cx.new(|_| NewGroup::default()),
             played: HashSet::new(),
             conversations: HashMap::new(),
             sink,
@@ -325,9 +329,49 @@ impl Store {
                         .update(cx, |c, cx| c.finish_search(&query, messages, truncated, cx));
                 }
             }
+            Event::NewGroupPicture(result) => match result {
+                Ok(path) => self
+                    .new_group
+                    .update(cx, |group, cx| group.set_picture(Some(path), cx)),
+                Err(_) => cx.emit(StoreEvent::Error(
+                    "Não foi possível usar esta imagem.".to_owned(),
+                )),
+            },
+            Event::GroupCreated { request, result } => self.group_created(request, result, cx),
             Event::Error(message) => cx.emit(StoreEvent::Error(message)),
             Event::Info(message) => cx.emit(StoreEvent::Info(message)),
             _ => {}
+        }
+    }
+
+    /// WhatsApp answered `CreateGroup`: the new group opens, or the notice
+    /// says why not and the draft stays for another try.
+    fn group_created(
+        &mut self,
+        request: u64,
+        result: Result<zapfast::new_group::Created, zapfast::new_group::CreateFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let answered = self
+            .new_group
+            .update(cx, |group, cx| group.created(request, result, cx));
+        match answered {
+            Some(Ok(created)) => {
+                self.open_chat(Some(created.chat), cx);
+                if !created.unadded.is_empty() {
+                    let names: Vec<String> = created
+                        .unadded
+                        .iter()
+                        .map(|id| self.person_name(id, cx))
+                        .collect();
+                    cx.emit(StoreEvent::Info(format!(
+                        "{} não puderam ser adicionados ao grupo. As configurações de privacidade deles podem não permitir.",
+                        names.join(", ")
+                    )));
+                }
+            }
+            Some(Err(failure)) => cx.emit(StoreEvent::Error(failure_text(failure).to_owned())),
+            None => {}
         }
     }
 
@@ -719,6 +763,47 @@ impl Store {
             preview: None,
         });
         true
+    }
+
+    // ---- Groups -----------------------------------------------------------
+
+    /// Starts putting a group together.
+    pub fn start_new_group(&mut self, cx: &mut Context<Self>) {
+        self.new_group.update(cx, |group, cx| group.open(cx));
+    }
+
+    /// Asks for the file dialog for the group's photo; it comes back cropped
+    /// and encoded as a group photo is.
+    pub fn pick_group_picture(&mut self) {
+        self.sink.send(Command::PickNewGroupPicture);
+    }
+
+    /// Sends the group to WhatsApp, or says what stops it.
+    pub fn create_group(&mut self, cx: &mut Context<Self>) {
+        if !self.session.read(cx).is_online() {
+            cx.emit(StoreEvent::Error(
+                failure_text(zapfast::new_group::CreateFailure::Offline).to_owned(),
+            ));
+            return;
+        }
+        match self.new_group.update(cx, |group, cx| group.create(cx)) {
+            Ok(request) => self.sink.send(Command::CreateGroup {
+                request: request.id,
+                subject: request.subject,
+                members: request.members,
+                picture: request.picture,
+            }),
+            Err(failure) => cx.emit(StoreEvent::Error(failure_text(failure).to_owned())),
+        }
+    }
+
+    /// Leaves a group. The chat stays, as one the reader left, once the
+    /// worker says so.
+    pub fn leave_group(&mut self, chat: &str) {
+        self.sink.send(Command::LeaveGroup {
+            chat: chat.to_owned(),
+            archive: false,
+        });
     }
 
     /// Reacts to a message with `emoji`; reacting again with the same emoji
@@ -1131,6 +1216,125 @@ mod tests {
         store.read_with(cx, |store, cx| {
             assert!(store.chats.read(cx).avatar("a@s.whatsapp.net").is_some());
         });
+    }
+
+    #[gpui::test]
+    fn a_group_is_created_by_intents_and_opens_when_whatsapp_answers(cx: &mut TestAppContext) {
+        use zapfast::new_group::{CreateFailure, Created};
+        let (store, sink) = setup(cx);
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let log = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(&store, move |_, event: &StoreEvent, _| match event {
+                StoreEvent::Error(text) => log.borrow_mut().push(format!("error {text}")),
+                StoreEvent::Info(text) => log.borrow_mut().push(format!("info {text}")),
+                _ => {}
+            })
+            .detach()
+        });
+        apply(&store, Event::Chats(vec![chat(CHAT, "Ana", 100)]), cx);
+        store.update(cx, |store, cx| store.start_new_group(cx));
+        let group = store.read_with(cx, |store, _| store.new_group.clone());
+        group.update(cx, |group, cx| {
+            group.toggle("a@s.whatsapp.net", cx);
+            group.toggle("b@s.whatsapp.net", cx);
+            group.advance(cx);
+            group.set_name("Time", cx);
+        });
+
+        // Without a link to WhatsApp nothing is sent, and the notice says why.
+        store.update(cx, |store, cx| store.create_group(cx));
+        assert!(sink.take().is_empty());
+        assert_eq!(seen.borrow().len(), 1);
+        assert!(seen.borrow()[0].contains("Conecte-se"));
+
+        connected(&store, cx);
+        store.update(cx, |store, cx| store.create_group(cx));
+        let sent = sink.take();
+        let [
+            Command::CreateGroup {
+                request,
+                subject,
+                members,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("one group to create, got {} commands", sent.len());
+        };
+        assert_eq!(subject, "Time");
+        assert_eq!(members.len(), 2);
+
+        // The answer opens the group, files who could not be added, and the
+        // draft is over.
+        apply(
+            &store,
+            Event::GroupCreated {
+                request: *request,
+                result: Ok(Created {
+                    chat: "120363000000000042@g.us".into(),
+                    unadded: vec!["b@s.whatsapp.net".into()],
+                }),
+            },
+            cx,
+        );
+        store.read_with(cx, |store, cx| {
+            assert_eq!(
+                store.chats.read(cx).open.as_deref(),
+                Some("120363000000000042@g.us")
+            );
+            assert!(store.new_group.read(cx).draft().is_none());
+        });
+        assert!(seen.borrow().last().unwrap().contains("não puderam"));
+
+        // A refusal keeps the draft and says why.
+        store.update(cx, |store, cx| store.start_new_group(cx));
+        group.update(cx, |group, cx| {
+            group.toggle("a@s.whatsapp.net", cx);
+            group.advance(cx);
+            group.set_name("Outro", cx);
+        });
+        store.update(cx, |store, cx| store.create_group(cx));
+        let Some(Command::CreateGroup { request, .. }) = sink.take().into_iter().next() else {
+            panic!("a second group to create");
+        };
+        apply(
+            &store,
+            Event::GroupCreated {
+                request,
+                result: Err(CreateFailure::RateLimited),
+            },
+            cx,
+        );
+        assert!(seen.borrow().last().unwrap().contains("demais"));
+        store.read_with(cx, |store, cx| {
+            assert!(store.new_group.read(cx).draft().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn a_picture_for_the_group_comes_back_and_leaving_is_a_command(cx: &mut TestAppContext) {
+        let (store, sink) = setup(cx);
+        store.update(cx, |store, cx| store.start_new_group(cx));
+        store.update(cx, |store, _| store.pick_group_picture());
+        assert!(matches!(
+            sink.take().as_slice(),
+            [Command::PickNewGroupPicture]
+        ));
+        apply(
+            &store,
+            Event::NewGroupPicture(Ok(std::path::PathBuf::from("group.jpg"))),
+            cx,
+        );
+        store.read_with(cx, |store, cx| {
+            let draft = store.new_group.read(cx).draft().cloned().unwrap();
+            assert_eq!(draft.picture, Some(std::path::PathBuf::from("group.jpg")));
+        });
+        store.update(cx, |store, _| store.leave_group("g@g.us"));
+        assert!(matches!(
+            sink.take().as_slice(),
+            [Command::LeaveGroup { chat, archive: false }] if chat == "g@g.us"
+        ));
     }
 
     #[gpui::test]
