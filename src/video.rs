@@ -213,8 +213,11 @@ pub fn arc(center: egui::Pos2, radius: f32, fraction: f32) -> Vec<egui::Pos2> {
         .collect()
 }
 
-/// The sound of the playing video on the default output device.
-struct Sound {
+/// The sound of the playing video on the default output device. Public so
+/// an interface that draws and paces the frames itself (the GPUI app) plays
+/// the same sound track the egui player does, with the same decoder and the
+/// same pitch-keeping stretch.
+pub struct Sound {
     device: crate::audio::Output,
     sink: rodio::Player,
     /// Video time the queued sound starts from.
@@ -286,7 +289,7 @@ fn queue_sound(sink: &rodio::Player, track: AacTrack, speed: f32) {
 impl Sound {
     /// Opens the file's sound, paused at `from`. A video without a sound
     /// track, or a computer without an output device, plays silently.
-    fn open(path: &Path, from: Duration, muted: bool, speed: f32) -> Option<Self> {
+    pub fn open(path: &Path, from: Duration, muted: bool, speed: f32) -> Option<Self> {
         let decoder = sound_decoder(path, from)?;
         let device = match crate::audio::open_output(None) {
             Ok(device) => device,
@@ -310,7 +313,7 @@ impl Sound {
     /// Queues the sound again from `from` at `speed`, paused. A fresh player
     /// keeps the seek off the audio thread, which `Player::try_seek` would
     /// wait for.
-    fn restart(&mut self, path: &Path, from: Duration, muted: bool, speed: f32) {
+    pub fn restart(&mut self, path: &Path, from: Duration, muted: bool, speed: f32) {
         let sink = rodio::Player::connect_new(self.device.mixer());
         sink.pause();
         sink.set_volume(if muted { 0.0 } else { 1.0 });
@@ -322,8 +325,28 @@ impl Sound {
         self.factor = speed.max(1.0);
     }
 
+    /// Starts or resumes the sound.
+    pub fn play(&self) {
+        self.sink.play();
+    }
+
+    /// Holds the sound where it is.
+    pub fn pause(&self) {
+        self.sink.pause();
+    }
+
+    /// Silences the sound without stopping it, so it stays in step.
+    pub fn set_muted(&self, muted: bool) {
+        self.sink.set_volume(if muted { 0.0 } else { 1.0 });
+    }
+
+    /// Whether the output device failed: drop this sound and open another.
+    pub fn failed(&self) -> bool {
+        self.device.failed()
+    }
+
     /// Position of the sound in the video, while there is sound left.
-    fn position(&self) -> Option<Duration> {
+    pub fn position(&self) -> Option<Duration> {
         (!self.sink.empty()).then(|| sound_position(self.base, self.sink.get_pos(), self.factor))
     }
 }
@@ -2150,6 +2173,22 @@ mod tests {
         let frames = decoder.by_ref().count() / channels;
         let sound = Duration::from_secs_f64(frames as f64 / f64::from(rate));
         assert!(sound > Duration::from_millis(2900), "got {sound:?}");
+    }
+
+    #[test]
+    fn a_sound_that_cannot_open_is_none_and_one_that_opens_is_controllable() {
+        assert!(Sound::open(Path::new("/nonexistent.mp4"), Duration::ZERO, false, 1.0).is_none());
+        // A machine without an output device plays silently: nothing to drive.
+        let Some(sound) = Sound::open(Path::new(SAMPLE), Duration::from_secs(1), true, 1.0) else {
+            return;
+        };
+        // Opened paused at the second it was asked to start from.
+        let start = sound.position().expect("the sound has something left");
+        assert!(start >= Duration::from_millis(900) && start < Duration::from_millis(1100));
+        sound.set_muted(false);
+        sound.play();
+        sound.pause();
+        assert!(!sound.failed());
     }
 
     #[test]

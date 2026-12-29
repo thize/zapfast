@@ -5,8 +5,11 @@
 //! and a second thread holds each frame back until it is due and hands it to
 //! the entity over a channel its task awaits: while a clip is paused there is
 //! no thread, no timer and no task, and while it plays the only wake-ups are
-//! the frames themselves. Sound is not played yet (the clip is muted), which
-//! is how GIFs are anyway.
+//! the frames themselves. The pacing thread also plays the video's sound
+//! (`zapfast::video::Sound`, the core's AAC decoder on the shared output) and
+//! lets it steer the frame clock once it drifts, so picture and sound stay in
+//! step. A GIF (a looped clip) has none, and the thread owns the sound, so
+//! stopping the clip stops it.
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -22,7 +25,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use zapfast::backend::Waker;
 use zapfast::pixels::PixelImage;
-use zapfast::video::{Delivery, decode_in_background};
+use zapfast::video::{Delivery, Sound, decode_in_background};
 use zapfast_gpui_media::{
     MediaPicture, MediaSource, VideoFit, VideoFrame, VideoSurface, render_image_from_bgra,
 };
@@ -30,6 +33,9 @@ use zapfast_gpui_media::{
 /// Longest side, in pixels, the frames are decoded at: twice a bubble's width,
 /// for a sharp picture on a 2x display.
 pub const SIDE: u32 = 600;
+
+/// How far the frame clock may drift from the sound before it follows it.
+const DRIFT: Duration = Duration::from_millis(60);
 
 /// How a clip stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +58,7 @@ enum Signal {
 /// The pacing thread of a playing clip. Dropping it stops the thread.
 struct Pacer {
     stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -71,6 +78,8 @@ pub struct Clip {
     poster: Option<Arc<RenderImage>>,
     state: ClipState,
     looped: bool,
+    /// Whether the sound is off: always for a GIF, by default never for a video.
+    muted: bool,
     pacer: Option<Pacer>,
     feed: Option<Task<()>>,
     loading_poster: Option<Task<()>>,
@@ -95,6 +104,7 @@ impl Clip {
             poster: None,
             state: ClipState::Paused,
             looped,
+            muted: looped,
             pacer: None,
             feed: None,
             loading_poster: None,
@@ -111,6 +121,19 @@ impl Clip {
     /// Whether the clip plays again when it ends (a GIF).
     pub fn is_looped(&self) -> bool {
         self.looped
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Turns the sound off or on, also while the clip plays.
+    pub fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.muted = muted;
+        if let Some(pacer) = &self.pacer {
+            pacer.muted.store(muted, Ordering::Relaxed);
+        }
+        cx.notify();
     }
 
     pub fn is_playing(&self) -> bool {
@@ -163,7 +186,8 @@ impl Clip {
             return;
         }
         let (sender, receiver) = unbounded();
-        self.pacer = Some(spawn_pacer(self.path.clone(), self.looped, sender));
+        let muted = Arc::new(AtomicBool::new(self.muted));
+        self.pacer = Some(spawn_pacer(self.path.clone(), self.looped, muted, sender));
         self.feed = Some(self.listen(receiver, cx));
         self.state = ClipState::Playing;
         cx.notify();
@@ -261,39 +285,85 @@ fn frame_of(image: &PixelImage) -> Option<VideoFrame> {
 }
 
 /// Starts the decoder and a thread that releases each frame at its time.
-fn spawn_pacer(path: PathBuf, looped: bool, signals: UnboundedSender<Signal>) -> Pacer {
+fn spawn_pacer(
+    path: PathBuf,
+    looped: bool,
+    muted: Arc<AtomicBool>,
+    signals: UnboundedSender<Signal>,
+) -> Pacer {
     let stop = Arc::new(AtomicBool::new(false));
     // GPUI's test scheduler is deterministic and panics when another thread
     // wakes one of its tasks, so the entity's tests run without the thread and
     // feed `apply` themselves; `pace` is tested on its own.
     #[cfg(test)]
     if !tests::THREADS.with(std::cell::Cell::get) {
-        return Pacer { stop, thread: None };
+        return Pacer {
+            stop,
+            muted,
+            thread: None,
+        };
     }
     let flag = stop.clone();
+    // A GIF has no sound; a video's follows `muted`.
+    let sound = (!looped).then(|| muted.clone());
     let thread = std::thread::Builder::new()
         .name("clip-pace".into())
-        .spawn(move || pace(&path, looped, &flag, &signals))
+        .spawn(move || pace(&path, looped, &flag, sound.as_deref(), &signals))
         .ok();
-    Pacer { stop, thread }
+    Pacer {
+        stop,
+        muted,
+        thread,
+    }
 }
 
-fn pace(path: &Path, looped: bool, stop: &AtomicBool, signals: &UnboundedSender<Signal>) {
+/// Releases the frames at their times and plays the sound beside them when
+/// `muted` is given (its value is whether the sound is off). The sound starts
+/// with the first frame and the frame clock follows it once the two drift
+/// apart; the sound belongs to this thread, so it ends when the thread does.
+fn pace(
+    path: &Path,
+    looped: bool,
+    stop: &AtomicBool,
+    muted: Option<&AtomicBool>,
+    signals: &UnboundedSender<Signal>,
+) {
     loop {
-        let started = Instant::now();
+        let mut sound = muted.and_then(|muted| {
+            Sound::open(path, Duration::ZERO, muted.load(Ordering::Relaxed), 1.0)
+        });
+        let mut heard_muted = muted.is_some_and(|muted| muted.load(Ordering::Relaxed));
         let deliveries = decode_in_background(path, Duration::ZERO, SIDE, Waker::default());
+        // When the video's time zero is, once the first frame is ready.
+        let mut started: Option<Instant> = None;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             match deliveries.recv() {
                 Ok(Delivery::Frame(at, image)) => {
-                    let due = started + at;
+                    let begun = *started.get_or_insert_with(|| {
+                        if let Some(sound) = &sound {
+                            sound.play();
+                        }
+                        Instant::now().checked_sub(at).unwrap_or_else(Instant::now)
+                    });
+                    let begun = follow(begun, sound.as_ref());
+                    started = Some(begun);
+                    let due = begun + at;
                     while let Some(left) = due.checked_duration_since(Instant::now()) {
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
                         std::thread::park_timeout(left);
+                    }
+                    if let (Some(playing), Some(muted)) = (&sound, muted) {
+                        if playing.failed() {
+                            sound = None;
+                        } else if muted.load(Ordering::Relaxed) != heard_muted {
+                            heard_muted = !heard_muted;
+                            playing.set_muted(heard_muted);
+                        }
                     }
                     let Some(frame) = frame_of(&image) else {
                         continue;
@@ -314,6 +384,21 @@ fn pace(path: &Path, looped: bool, stop: &AtomicBool, signals: &UnboundedSender<
             signals.unbounded_send(Signal::Ended).ok();
             return;
         }
+    }
+}
+
+/// `started` moved so the frame clock agrees with the sound, once they differ
+/// by more than [`DRIFT`]. Small differences are left alone: the sound's
+/// position advances in steps.
+fn follow(started: Instant, sound: Option<&Sound>) -> Instant {
+    let Some(heard) = sound.and_then(Sound::position) else {
+        return started;
+    };
+    let now = Instant::now();
+    if heard.abs_diff(now.saturating_duration_since(started)) > DRIFT {
+        now.checked_sub(heard).unwrap_or(started)
+    } else {
+        started
     }
 }
 
@@ -347,7 +432,7 @@ mod tests {
         let (sender, mut receiver) = unbounded();
         let stop = AtomicBool::new(false);
         let started = Instant::now();
-        pace(&sample(), false, &stop, &sender);
+        pace(&sample(), false, &stop, None, &sender);
         drop(sender);
         let mut frames = 0;
         let mut last = None;
@@ -367,7 +452,7 @@ mod tests {
     fn the_pacer_stops_when_told_and_reports_a_file_it_cannot_play() {
         let (sender, mut receiver) = unbounded();
         let stop = AtomicBool::new(true);
-        pace(&sample(), true, &stop, &sender);
+        pace(&sample(), true, &stop, None, &sender);
         drop(sender);
         assert!(
             block_on(receiver.next()).is_none(),
@@ -379,6 +464,7 @@ mod tests {
             Path::new("/nonexistent.mp4"),
             false,
             &AtomicBool::new(false),
+            None,
             &sender,
         );
         drop(sender);
@@ -386,6 +472,61 @@ mod tests {
             block_on(receiver.next()),
             Some(Signal::Unsupported)
         ));
+    }
+
+    #[test]
+    fn a_video_with_sound_paces_the_same_frames_and_ends() {
+        // With the sound on (or the machine without an output device, which
+        // plays silently) the clip still ends after its own length.
+        let (sender, mut receiver) = unbounded();
+        let muted = AtomicBool::new(false);
+        let started = Instant::now();
+        pace(
+            &sample(),
+            false,
+            &AtomicBool::new(false),
+            Some(&muted),
+            &sender,
+        );
+        drop(sender);
+        let mut frames = 0;
+        let mut ended = false;
+        while let Some(signal) = block_on(receiver.next()) {
+            match signal {
+                Signal::Frame(_) => frames += 1,
+                Signal::Ended => ended = true,
+                Signal::Unsupported => panic!("the sample plays"),
+            }
+        }
+        assert!(frames > 1 && ended, "frames: {frames}, ended: {ended}");
+        assert!(started.elapsed() > Duration::from_millis(100));
+    }
+
+    #[test]
+    fn the_frame_clock_keeps_its_time_without_a_sound() {
+        let started = Instant::now() - Duration::from_secs(1);
+        assert_eq!(follow(started, None), started);
+    }
+
+    #[gpui::test]
+    fn a_video_is_heard_and_a_gif_is_not(cx: &mut TestAppContext) {
+        let video = cx.new(|cx| Clip::new(sample(), (200., 120.), 0., false, cx));
+        let gif = cx.new(|cx| Clip::new(sample(), (200., 120.), 0., true, cx));
+        assert!(!video.read_with(cx, |c, _| c.is_muted()));
+        assert!(gif.read_with(cx, |c, _| c.is_muted()));
+        video.update(cx, |clip, cx| {
+            clip.play(cx);
+            clip.set_muted(true, cx);
+        });
+        assert!(video.read_with(cx, |c, _| c.is_muted()));
+        let flag = video.read_with(cx, |c, _| {
+            c.pacer
+                .as_ref()
+                .expect("playing")
+                .muted
+                .load(Ordering::Relaxed)
+        });
+        assert!(flag, "the playing thread is told");
     }
 
     #[gpui::test]
